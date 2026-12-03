@@ -138,10 +138,15 @@ export function nextWriting(before: Written | null, logs: DebugLogs, source: Deb
 
 const pad = (n: number, width = 2) => String(n).padStart(width, "0");
 
-/** The local time of `time` (milliseconds since the epoch), to the millisecond: `16:18:31.204`. */
-export function clockTime(time: number): string {
+/**
+ * The local date and time of `time` (milliseconds since the epoch), to the millisecond:
+ * `2026-12-04 16:18:31.204`. The date is there because the app stays open for days, and a
+ * copied line should say when it was written on its own.
+ */
+export function stampTime(time: number): string {
   const date = new Date(time);
-  return `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}.${pad(date.getMilliseconds(), 3)}`;
+  const day = `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+  return `${day} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}.${pad(date.getMilliseconds(), 3)}`;
 }
 
 /**
@@ -169,7 +174,7 @@ const origin = (entry: DebugLogEntry) => (entry.connection === null ? entry.targ
 
 /** A record as a line of plain text, for copying and searching. */
 export function plainLine(entry: DebugLogEntry): string {
-  return `${clockTime(entry.time)} ${entry.level.toUpperCase().padEnd(5)} ${origin(entry)} ${visible(entry.message)}`;
+  return `${stampTime(entry.time)} ${entry.level.toUpperCase().padEnd(5)} ${origin(entry)} ${visible(entry.message)}`;
 }
 
 /** The color of each level's name (SGR), from the terminal's color scheme. */
@@ -187,7 +192,7 @@ export function terminalLine(entry: DebugLogEntry): string {
   const message = visible(entry.message).replace(/\n/g, CONTINUATION);
   const level = `\x1b[${LEVEL_COLORS[entry.level]}m${entry.level.toUpperCase().padEnd(5)}\x1b[0m`;
   const text = entry.level === "error" ? `\x1b[31m${message}\x1b[0m` : message;
-  return `\x1b[2m${clockTime(entry.time)}\x1b[0m ${level} \x1b[2m${origin(entry)}\x1b[0m ${text}\r\n`;
+  return `\x1b[2m${stampTime(entry.time)}\x1b[0m ${level} \x1b[2m${origin(entry)}\x1b[0m ${text}\r\n`;
 }
 
 /** Whether the window shows `entry` under `filter`. */

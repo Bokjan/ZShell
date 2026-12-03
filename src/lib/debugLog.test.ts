@@ -4,7 +4,6 @@ import { DEBUG_LOG_FRONTEND_LINES } from "../ipc/bindings";
 import {
   addEntries,
   clearUpTo,
-  clockTime,
   describe,
   nextWriting,
   NO_LOGS,
@@ -12,6 +11,7 @@ import {
   report,
   sendRecordsWith,
   shown,
+  stampTime,
   terminalLine,
   visible,
   type DebugLogEntry,
@@ -106,9 +106,9 @@ group("nextWriting", () => {
   });
 });
 
-it("shows the local time to the millisecond", () => {
-  expect(clockTime(at)).toBe("16:18:31.204");
-  expect(clockTime(new Date(2026, 0, 1, 1, 2, 3, 4).getTime())).toBe("01:02:03.004");
+it("shows the local date and time to the millisecond", () => {
+  expect(stampTime(at)).toBe("2026-10-29 16:18:31.204");
+  expect(stampTime(new Date(2026, 0, 1, 1, 2, 3, 4).getTime())).toBe("2026-01-01 01:02:03.004");
 });
 
 it("makes control characters visible, keeping line breaks", () => {
@@ -118,9 +118,11 @@ it("makes control characters visible, keeping line breaks", () => {
 
 it("writes a record as a line", () => {
   const record = entry(1, { level: "warn", connection: 12, message: "the server sent\x1b[2J" });
-  expect(plainLine(record)).toBe("16:18:31.204 WARN  #12 ssh the server sent\\x1b[2J");
+  expect(plainLine(record)).toBe("2026-10-29 16:18:31.204 WARN  #12 ssh the server sent\\x1b[2J");
   const line = terminalLine(entry(2, { level: "error", message: "first\nsecond" }));
-  expect(line).toBe("\x1b[2m16:18:31.204\x1b[0m \x1b[1;31mERROR\x1b[0m \x1b[2mssh\x1b[0m \x1b[31mfirst\r\n    second\x1b[0m\r\n");
+  expect(line).toBe(
+    "\x1b[2m2026-10-29 16:18:31.204\x1b[0m \x1b[1;31mERROR\x1b[0m \x1b[2mssh\x1b[0m \x1b[31mfirst\r\n    second\x1b[0m\r\n",
+  );
   // Nothing but the colors and its own line breaks act on the terminal.
   expect(terminalLine(entry(3, { message: "\x1b]0;title\x07\r" })).replace(/\x1b\[[0-9;]*m/g, "")).not.toMatch(
     /[\x00-\x09\x0b\x0c\x0e-\x1f]/,
