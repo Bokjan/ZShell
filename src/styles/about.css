@@ -32,6 +32,11 @@
 .about-app .hint {
   margin: 0;
 }
+/* After the web view's version, which stays in the middle as without it: the icon (12px, 4px
+   after the text) takes no room on the line. */
+.about-app .help-tip {
+  margin-right: -16px;
+}
 /* A version, copied with a click: text with the pointer and a tooltip as its only signs. */
 .about-copy {
   padding: 0;
