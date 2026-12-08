@@ -107,5 +107,5 @@ pub fn limited_on_battery() -> bool {
     let mut capabilities = SYSTEM_POWER_CAPABILITIES::default();
     // SAFETY: a structure to fill.
     let known = unsafe { GetPwrCapabilities(&mut capabilities) };
-    known && capabilities.AoAc && capabilities.SystemBatteriesPresent
+    known != 0 && capabilities.AoAc != 0 && capabilities.SystemBatteriesPresent != 0
 }
