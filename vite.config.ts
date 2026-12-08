@@ -4,13 +4,29 @@ import react, { reactCompilerPreset } from "@vitejs/plugin-react";
 import babel from "@rolldown/plugin-babel";
 // @ts-expect-error type error without @types/node package
 import process from "node:process";
+// @ts-expect-error type error without @types/node package
+import { execSync } from "node:child_process";
 const host = process.env.TAURI_DEV_HOST;
+
+/**
+ * The year of the commit built, the last of the copyright's years in About ZShell: a version
+ * built again later still says when it was made. This year without git (a source archive).
+ */
+function commitYear(): number {
+  try {
+    const year = execSync("git log -1 --format=%cd --date=format:%Y", { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+    return Number(year.trim()) || new Date().getFullYear();
+  } catch {
+    return new Date().getFullYear();
+  }
+}
 
 // https://vite.dev/config/
 export default defineConfig(() => ({
   // React Compiler memoizes the components and hooks; every one of them must compile
   // (src/compiler.test.ts checks, and "渲染与 memo" in docs/ARCHITECTURE.md says why).
   plugins: [react(), babel({ presets: [reactCompilerPreset()] })],
+  define: { __COMMIT_YEAR__: JSON.stringify(commitYear()) },
 
   test: {
     // Vitest caches a test file's transform while the file is unchanged, `import.meta.glob`

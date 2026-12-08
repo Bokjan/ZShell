@@ -20,6 +20,12 @@ import { Modal } from "./Modal";
 
 const LICENSE_URL = "https://github.com/Bokjan/ZShell/blob/main/LICENSE.md";
 const PRIVACY_POLICY_URL = "https://github.com/Bokjan/ZShell/blob/main/PRIVACY.md";
+/**
+ * The copyright's years: from the first release to the year of the commit built, as
+ * `scripts/release.sh prepare` writes them into `tauri.conf.json` for the bundles.
+ */
+const FIRST_YEAR = 2026;
+const COPYRIGHT_YEARS = __COMMIT_YEAR__ > FIRST_YEAR ? `${FIRST_YEAR}–${__COMMIT_YEAR__}` : `${FIRST_YEAR}`;
 
 /**
  * About ZShell, the same on every platform (macOS's own About panel follows the system's
@@ -82,7 +88,7 @@ export function AboutDialog({ onClose }: { onClose(): void }) {
                 {webview.installed && <HelpTip info text={t("about.webviewInstalled", { version: webview.installed })} />}
               </p>
             )}
-            <p className="hint">{t("about.copyright")}</p>
+            <p className="hint">{t("about.copyright", { years: COPYRIGHT_YEARS })}</p>
             <div className="about-links">
               {externalLink(t("about.license"), LICENSE_URL)}
               {externalLink(t("about.privacyPolicy"), PRIVACY_POLICY_URL)}

@@ -101,7 +101,7 @@
   },
   "about": {
     "version": "Version {version}",
-    "copyright": "Copyright © 2026 Boyin Chen. All rights reserved.",
+    "copyright": "Copyright © {years} Boyin Chen. All rights reserved.",
     "license": "License",
     "privacyPolicy": "Privacy Policy",
     "thirdPartyLicenses": "Third-Party Licenses",

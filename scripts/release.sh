@@ -3,8 +3,9 @@
 # and builds a release of it only when asked:
 #
 #   scripts/release.sh prepare X.Y.Z   sets the version in src-tauri/Cargo.toml (and
-#                                       Cargo.lock) and adds the version's section to
-#                                       CHANGELOG.md, generated with git-cliff
+#                                       Cargo.lock) and the copyright's years in
+#                                       tauri.conf.json, and adds the version's section
+#                                       to CHANGELOG.md, generated with git-cliff
 #   (edit CHANGELOG.md)
 #   scripts/release.sh tag [git commit options...]
 #                                       runs the checks, commits "chore: release vX.Y.Z"
@@ -20,6 +21,9 @@ cd "$(dirname "$0")/.."
 
 manifest=src-tauri/Cargo.toml
 changelog=CHANGELOG.md
+conf=src-tauri/tauri.conf.json
+# The first year of the copyright, as FIRST_YEAR in src/components/AboutDialog.tsx.
+first_year=2026
 # A fixed version: the changelog shouldn't change with whatever git-cliff is latest on npm,
 # nor run code that hasn't been looked at.
 git_cliff=git-cliff@2.14.2
@@ -54,7 +58,7 @@ prepare() {
 
   # A failure from here on (git-cliff without a network, say) puts the files back, so that
   # the tree is clean for running prepare again.
-  trap 'git checkout -q -- "$manifest" src-tauri/Cargo.lock "$changelog"; echo "error: prepare failed; nothing was changed" >&2' EXIT
+  trap 'git checkout -q -- "$manifest" src-tauri/Cargo.lock "$conf" "$changelog"; echo "error: prepare failed; nothing was changed" >&2' EXIT
 
   # The package's own version is the first `version =` line.
   awk -v version="$version" '!done && /^version = "/ { $0 = "version = \"" version "\""; done = 1 } 1' \
@@ -63,6 +67,16 @@ prepare() {
   [[ $(current_version) == "$version" ]] || die "could not set the version in $manifest"
   # Rewrites the lock file's entry for the app without updating any dependency.
   cargo metadata --format-version 1 --manifest-path "$manifest" >/dev/null
+
+  # The copyright in the bundles (the Windows file properties, macOS's Info.plist) runs to the
+  # year of the release commit, as About ZShell's runs to the year of the commit built.
+  local year years
+  year=$(date +%Y)
+  years=$first_year
+  if ((year > first_year)); then years="$first_year–$year"; fi
+  sed -E "s/(\"copyright\": \"Copyright © )[^ ]+ /\1$years /" "$conf" >"$conf.tmp"
+  mv "$conf.tmp" "$conf"
+  grep -q "\"copyright\": \"Copyright © $years " "$conf" || die "could not set the copyright's years in $conf"
 
   if grep -q '^## \[[0-9]' "$changelog"; then
     # Earlier versions' sections stay as they were edited.
@@ -85,13 +99,16 @@ tag() {
   ! git rev-parse -q --verify "refs/tags/v$version" >/dev/null || die "tag v$version already exists; run '$0 prepare X.Y.Z' first"
   grep -q "^## \[$version\]" "$changelog" || die "$changelog has no section for $version"
   local unexpected
-  unexpected=$(git status --porcelain | cut -c4- | grep -vxE "$manifest|src-tauri/Cargo.lock|$changelog" || true)
-  [[ -z $unexpected ]] || die "unexpected changes besides the version and the changelog:
+  unexpected=$(git status --porcelain | cut -c4- | grep -vxE "$manifest|src-tauri/Cargo.lock|$conf|$changelog" || true)
+  [[ -z $unexpected ]] || die "unexpected changes besides the version, the copyright and the changelog:
 $unexpected"
   # Of the manifest and the lock file, only the app's version: a dependency changed by hand
   # after prepare would go into the release commit unnoticed.
   unexpected=$(git diff -U0 -- "$manifest" src-tauri/Cargo.lock | grep -E '^[-+]([^-+]|$)' | grep -vE '^[-+]version = "' || true)
   [[ -z $unexpected ]] || die "$manifest or src-tauri/Cargo.lock changed besides the version:
+$unexpected"
+  unexpected=$(git diff -U0 -- "$conf" | grep -E '^[-+]([^-+]|$)' | grep -vE '^[-+] *"copyright": ' || true)
+  [[ -z $unexpected ]] || die "$conf changed besides the copyright:
 $unexpected"
 
   # As CI runs them: with the lock files as they are.
@@ -101,7 +118,7 @@ $unexpected"
   pnpm test
   (cd src-tauri && cargo fmt --check && cargo clippy --locked --all-targets -- -D warnings && cargo test --locked)
 
-  git add "$manifest" src-tauri/Cargo.lock "$changelog"
+  git add "$manifest" src-tauri/Cargo.lock "$conf" "$changelog"
   git commit -m "chore: release v$version" "$@"
   git tag -a "v$version" -m "ZShell v$version"
 
