@@ -66,9 +66,6 @@
   user-select: text;
   -webkit-user-select: text;
 }
-.known-hosts-item button {
-  flex-shrink: 0;
-}
 .known-hosts-empty {
   margin: 12px;
   color: var(--text-muted);

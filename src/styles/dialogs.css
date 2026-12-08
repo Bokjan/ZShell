@@ -361,6 +361,7 @@ input::-ms-reveal {
 }
 .dialog button.secondary:disabled {
   opacity: 0.5;
+  cursor: default;
 }
 /* Fields side by side share the row's width. Otherwise a field is at least as wide as its
    content, a menu as wide as its longest choice, which pushes the row past the dialog in

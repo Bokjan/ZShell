@@ -127,7 +127,7 @@ export function KnownHostsDialog({ onClose, onChanged }: Props) {
                   {entry.algorithm} · {entry.fingerprint ?? t("knownHosts.unreadableKey")}
                 </span>
               </div>
-              <button type="button" onClick={() => setRemoving(entry)}>
+              <button type="button" className="secondary" onClick={() => setRemoving(entry)}>
                 {t("knownHosts.remove")}
               </button>
             </div>
