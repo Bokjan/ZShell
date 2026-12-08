@@ -11,7 +11,6 @@
 | 等待上游 | SSH：重交换时不比对主机密钥 | russh 在重交换时交出主机密钥（russh#812，别人提的 PR russh#815 等评审） |
 | 等待上游 | SSH：一个通道没读，整条连接的接收都停下（已绕过） | 维护者拒绝过同样做法的 PR（russh#730）；考虑用 `[patch]` 维护分支 |
 | 等待上游 | SSH：对端关闭通道后，等窗口的写入一直挂着（已绕过） | 我们的 russh#826 合入并发版 |
-| 等待上游 | Windows：windows-rs 0.100 只发了一部分 | `windows` 0.100 发布后三个 crate 一起升 |
 | 等待上游 | Linux：zbus 停在 5 | tauri-plugin-notification（PR 已开）、tauri-plugin-opener 和 keyring（经 zbus-secret-service-keyring-store）都升到 zbus 6 |
 | 等待上游 | 前端：Babel 8 下 React Compiler 编译不了带默认值的解构参数 | react/react#36868 修复并发布 `babel-plugin-react-compiler`（社区修复 PR 未合入） |
 | 等待上游 | 前端：升级到 xterm.js 的下一个正式版，同时做 M43、M44 | xterm.js 发布 6.0.0 之后的正式版（版本号可能是 7.0.0） |
@@ -64,13 +63,6 @@
 - **处理**：russh 在重交换时把主机密钥交给 handler 之后（按 #815 的形状，就是实现 `check_server_key_rekey`），在 `ssh/handler.rs` 里要求和初次接受的是同一把（#815 下 `presented` 等于 `previous`；证书比对证书本身），不同就断开，不再询问用户。之前那段比对代码因为永远走不到，已经删掉（v2.11.1）。
 - **补充给 #812 的**：重交换时 `KexProgress::Done` 带着 `server_host_key` 和 `server_host_certificate`，只是没有交给 handler。OpenSSH 每次密钥交换都验证主机密钥（`sshconnect2.c` 的 `verify_host_key_callback`）：和上次验证过的那把相同就直接通过（`sshconnect.c` 的 `previous_host_key`），不同就照初次那样重新查 known_hosts，并不要求和初次的一致。ZShell 打算更严一些，是因为会话中途不便在终端里询问。
 - **登记**：2026-10-12（代码审查 L10）。
-
-### Windows：windows-rs 0.100 只发了一部分
-
-- **现象**：Dependabot 提了把 `windows-core` 升到 0.100、`windows-future` 升到 0.100 的 PR（#6、#7），Windows 上编译失败：`#[implement]` 生成的代码用的是 `windows` 0.62 依赖的 `windows-core` 0.62，依赖树里有两个版本的 `windows_core`，`IDataObject: Interface` 等约束不满足。
-- **原因**：windows-rs 2026-09-03 发布 0.100.0 时，`windows-core`、`windows-future`、`windows-implement` 等小 crate 上了 crates.io，`windows` 本体还没发，最新仍是 0.62.2。按 [microsoft/windows-rs#4867](https://github.com/microsoft/windows-rs/issues/4867)，`windows` 和 `windows-sys` 改用从 SDK 头文件生成的新元数据，可能晚些才发布。新元数据下很多 Win32 API 的签名、类型和 feature 名都会变。
-- **处理**：`.github/dependabot.yml` 已经忽略 `windows-core` 和 `windows-future`，两个 PR 已关闭。`windows` 0.100 发布后，Dependabot 会提它的升级。那时手动把三个 crate 一起升到同一版本，按新 API 改用到它们的代码（`sftp/drag/win.rs` 的拖放、`applock/win.rs` 的 Windows Hello、`pty/shell.rs` 的 `WindowsIntegrityPolicy`），交给 Windows 上的 CI 编译。`windows-sys` 0.61 版本号独立，不受影响。
-- **登记**：2026-10-15。
 
 ### Linux：zbus 停在 5
 

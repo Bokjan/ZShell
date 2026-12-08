@@ -113,7 +113,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
 ] }
-windows = { version = "0.62", features = [
+windows = { version = "0.101", features = [
     "Security_Credentials_UI",
     "System_Profile",
     "Win32_Foundation",
@@ -129,11 +129,15 @@ windows = { version = "0.62", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 # `#[implement]` from `windows` refers to `windows_core` by name.
-windows-core = "0.62"
+windows-core = "0.101"
 # Waiting on Windows Hello (`IAsyncOperation`; already in the tree through `windows`).
-windows-future = "0.3"
+windows-future = "0.101"
 # The web view's settings that Tauri doesn't pass on (its version, already in the tree through Tauri).
 webview2-com = "0.39"
+# The `windows-core` webview2-com is built on, still older than ours: its interfaces are cast and its
+# errors and strings handled with this one (already in the tree through Tauri). Drop it once
+# webview2-com is on the same `windows` as we are.
+webview2-windows-core = { package = "windows-core", version = "0.62" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"

@@ -43,7 +43,8 @@ updates:
         exclude-patterns: ["tauri", "tauri-*", "russh", "russh-*"]
     ignore:
       # They must be the versions `windows` itself depends on (`#[implement]` mixes their types), so
-      # they are bumped by hand along with it.
+      # they are bumped by hand along with it. `windows-core` is also there a second time, renamed,
+      # at the version webview2-com is built on, which follows Tauri rather than us.
       - dependency-name: windows-core
       - dependency-name: windows-future
       # zbus 6 drops the blocking API, and keyring and the Tauri plugins still use zbus 5; we move
