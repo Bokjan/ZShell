@@ -122,7 +122,8 @@
   --border: #e2e2e2;
   /* On white a gray face reads as an old raised button: a white one, its border drawing it. */
   --button-bg: #ffffff;
-  /* As the chosen scheme and segmented choices are marked in the same dialog. */
+  /* The light accent fill of the chosen scheme and segmented choices in the same dialog; with
+     no accent border to set it apart, its text is in the accent as well. */
   --nav-selected: var(--accent-soft);
   --nav-selected-text: var(--accent);
   --input-border: #c8c8c8;

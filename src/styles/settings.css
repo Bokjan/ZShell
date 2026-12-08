@@ -65,7 +65,8 @@
 .settings-nav-list button:focus-visible {
   outline-offset: -2px;
 }
-.settings-nav-list button:hover:not(:disabled) {
+/* Not the chosen one, which keeps its mark under the pointer, where it is just after a click. */
+.settings-nav-list button:hover:not(:disabled, .on) {
   background: var(--bg-hover);
 }
 .settings-nav-list button.on {
