@@ -11,6 +11,7 @@
 | 等待上游 | SSH：重交换时不比对主机密钥 | russh 在重交换时交出主机密钥（russh#812，别人提的 PR russh#815 等评审） |
 | 等待上游 | SSH：一个通道没读，整条连接的接收都停下（已绕过） | 维护者拒绝过同样做法的 PR（russh#730）；考虑用 `[patch]` 维护分支 |
 | 等待上游 | SSH：对端关闭通道后，等窗口的写入一直挂着（已绕过） | 我们的 russh#826 合入并发版 |
+| 等待上游 | Windows：依赖树里有两份 windows-rs（0.62 和 0.101，已绕过） | webview2-com 升到 windows 0.101，wry、tao、tauri 跟上并发版 |
 | 等待上游 | Linux：zbus 停在 5 | tauri-plugin-notification（PR 已开）、tauri-plugin-opener 和 keyring（经 zbus-secret-service-keyring-store）都升到 zbus 6 |
 | 等待上游 | 前端：Babel 8 下 React Compiler 编译不了带默认值的解构参数 | react/react#36868 修复并发布 `babel-plugin-react-compiler`（社区修复 PR 未合入） |
 | 等待上游 | 前端：升级到 xterm.js 的下一个正式版，同时做 M43、M44 | xterm.js 发布 6.0.0 之后的正式版（版本号可能是 7.0.0） |
@@ -63,6 +64,15 @@
 - **处理**：russh 在重交换时把主机密钥交给 handler 之后（按 #815 的形状，就是实现 `check_server_key_rekey`），在 `ssh/handler.rs` 里要求和初次接受的是同一把（#815 下 `presented` 等于 `previous`；证书比对证书本身），不同就断开，不再询问用户。之前那段比对代码因为永远走不到，已经删掉（v2.11.1）。
 - **补充给 #812 的**：重交换时 `KexProgress::Done` 带着 `server_host_key` 和 `server_host_certificate`，只是没有交给 handler。OpenSSH 每次密钥交换都验证主机密钥（`sshconnect2.c` 的 `verify_host_key_callback`）：和上次验证过的那把相同就直接通过（`sshconnect.c` 的 `previous_host_key`），不同就照初次那样重新查 known_hosts，并不要求和初次的一致。ZShell 打算更严一些，是因为会话中途不便在终端里询问。
 - **登记**：2026-10-12（代码审查 L10）。
+
+### Windows：依赖树里有两份 windows-rs（0.62 和 0.101，已绕过）
+
+- **现象**：ZShell 自己用的 `windows`、`windows-core`、`windows-future` 已升到 0.101（提交 102ae77），但 Tauri 2.13 那一套（tauri、tauri-runtime、tauri-runtime-wry、wry、tao、webview2-com、tauri-plugin-opener、tauri-winrt-notification，还有 pageant 和 iana-time-zone）仍在 windows-rs 0.62。Windows 上 `windows`、`windows-core`、`windows-implement`、`windows-interface` 等各编译两份，构建更慢；行为不受影响。
+- **原因**：`windows` 本体跳过了 0.100，0.101.0 在 2026-11-30 才发布，Tauri 2.13（2026-11-28）来不及跟上。链条的底是 webview2-com：wry 用它的 WebView2 接口，tauri 的 `with_webview` 交给我们的也是这些接口，只能用它编译时用的那个 `windows-core` 来 `cast`、处理错误和 `PWSTR`。
+- **绕过**：`Cargo.toml` 里另加一份改名的 `webview2-windows-core`（`package = "windows-core"`，0.62），只给 `window/win.rs` 的 WebView2 代码用（`disable_browser_keys`、`webview`）。`dependabot.yml` 对 `windows-core` 的 ignore 同时挡住它，Dependabot 不会去升这一份。
+- **上游**：2026-12-08 核对：webview2-com 0.39.1（[wravery/webview2-rs](https://github.com/wravery/webview2-rs)）仍要求 `windows-core` 0.62，没有升级的 PR；wry 有 Renovate 提的 [tauri-apps/wry#1975](https://github.com/tauri-apps/wry/pull/1975)（把 `windows` 升到 0.101，CI 失败，没人处理）；tao 和 tauri 的 main 仍是 0.62。依赖顺序是 webview2-com → wry → tauri-runtime-wry / tauri，tao 和 tauri 的其余部分可以各自升。
+- **处理**：Tauri 发了整套都用 windows 0.101（或更新、且和我们一致的版本）的版本后，升 Tauri，删掉 `Cargo.toml` 里的 `webview2-windows-core` 和它的注释，`window/win.rs` 改回 `use windows_core::{Interface, PWSTR}` 和 `windows_core::Error`，再删掉 `dependabot.yml` 注释里关于这一份的那句。用 `cargo tree -d --target x86_64-pc-windows-msvc` 确认 `windows` 只剩一份。如果那时 windows-rs 又发了新版本、Tauri 用的和我们不一样，就把我们的三个 crate 调到 Tauri 用的那个版本，不再领先。
+- **登记**：2026-12-08。
 
 ### Linux：zbus 停在 5
 
