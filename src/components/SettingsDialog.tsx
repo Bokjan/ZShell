@@ -282,12 +282,12 @@ export function SettingsDialog({ localAllowed, request, onAbout, onClose }: Prop
               ))}
             </ul>
             {/* Not sections but what the app menu opens, for those who look here for the version
-                or the log: links rather than items of the list, which only scrolls. */}
+                or the log: below a line and quieter than the sections, which only scroll. */}
             <div className="settings-nav-links">
-              <button type="button" className="link" onClick={onAbout}>
+              <button type="button" onClick={onAbout}>
                 {t("appMenu.items.about")}
               </button>
-              <button type="button" className="link" onClick={debugLog.open}>
+              <button type="button" onClick={debugLog.open}>
                 {t("appMenu.items.debugLog")}
               </button>
             </div>
