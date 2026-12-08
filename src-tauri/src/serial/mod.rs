@@ -410,8 +410,13 @@ mod tests {
     /// test plays the device on the master side.
     fn fake_device() -> (File, String) {
         let (master, slave) = crate::fd::test_pty();
-        // SAFETY: `slave` is an open terminal; ttyname returns a C string or null.
-        let name = unsafe { CStr::from_ptr(libc::ttyname(slave.as_raw_fd())) }.to_string_lossy().into_owned();
+        // Not ttyname, whose static buffer another test calling this at the same time may be
+        // writing (seen on Linux as "/dev/pts/" without the number).
+        let mut buffer = [0u8; 128];
+        // SAFETY: `slave` is an open terminal, and the buffer is as long as said.
+        let result = unsafe { libc::ttyname_r(slave.as_raw_fd(), buffer.as_mut_ptr().cast(), buffer.len()) };
+        assert_eq!(result, 0, "ttyname_r: {}", std::io::Error::from_raw_os_error(result));
+        let name = CStr::from_bytes_until_nul(&buffer).unwrap().to_string_lossy().into_owned();
         // The slave is reopened by name.
         drop(slave);
         let master = File::from(master);
