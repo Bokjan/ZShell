@@ -1,7 +1,9 @@
 import { useEffect, useRef, useState, type InputHTMLAttributes, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
+import type { i18n as I18n } from "i18next";
 
+import { englishLookup, type Catalog, type EnglishLookup } from "../../lib/englishText";
 import { nextFieldText } from "../../lib/fieldText";
 import { wholeNumber } from "../../lib/format";
 import { isComposing } from "../../lib/platform";
@@ -68,18 +70,22 @@ export function Setting({ children }: { children: ReactNode }) {
  * `query`, each word found in the setting's text (label, hint, choices) or its section's
  * title, and the sections left without any. Returns the sections still shown. It reads the
  * rendered text, so that it covers every setting in any language without a list to keep in
- * sync.
+ * sync; in another language than English, the English of that text matches too (see
+ * `englishLookup`).
  */
-export function filterSettings(content: HTMLElement, query: string): SectionId[] {
+export function filterSettings(content: HTMLElement, query: string, i18n: I18n): SectionId[] {
   const words = query.toLowerCase().split(/\s+/).filter(Boolean);
+  const local =
+    words.length > 0 && i18n.language !== "en" ? (i18n.getResourceBundle(i18n.language, "translation") as Catalog | undefined) : undefined;
+  const english = local ? englishLookup(local, i18n.getResourceBundle("en", "translation") as Catalog) : undefined;
   const shown: SectionId[] = [];
   for (const section of Array.from(content.querySelectorAll<HTMLElement>("section[data-section]"))) {
     const heading = section.querySelector("h3");
-    const title = heading?.textContent?.toLowerCase() ?? "";
+    const title = heading ? searchText(heading, english) : "";
     let any = false;
     for (const item of Array.from(section.children)) {
       if (item === heading || !(item instanceof HTMLElement)) continue;
-      const text = item.textContent?.toLowerCase() ?? "";
+      const text = searchText(item, english);
       item.hidden = !words.every((word) => title.includes(word) || text.includes(word));
       any ||= !item.hidden;
     }
@@ -87,6 +93,20 @@ export function filterSettings(content: HTMLElement, query: string): SectionId[]
     if (any) shown.push(section.dataset.section as SectionId);
   }
   return shown;
+}
+
+/**
+ * An element's text in lower case, then the English of each of its texts on lines of their
+ * own: the words of a query have no spaces, so none matches across the two.
+ */
+function searchText(element: Element, english: EnglishLookup | undefined) {
+  let text = element.textContent ?? "";
+  if (english) {
+    const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+    for (let node = walker.nextNode(); node; node = walker.nextNode())
+      for (const found of english(node.nodeValue ?? "")) text += `\n${found}`;
+  }
+  return text.toLowerCase();
 }
 
 /**

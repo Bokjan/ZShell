@@ -62,7 +62,7 @@ interface Place {
 let lastPlace: Place | null = null;
 
 export function SettingsDialog({ localAllowed, request, onAbout, onClose }: Props) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const { shortcutRows, shellKeyLabels, shortcutLabel, formatList } = useLocale();
   const { settings, update } = useSettings();
   const terminal = settings.terminal;
@@ -139,9 +139,9 @@ export function SettingsDialog({ localAllowed, request, onAbout, onClose }: Prop
   }, []);
 
   const applySearch = useCallback(() => {
-    const next = filterSettings(contentRef.current!, queryRef.current);
+    const next = filterSettings(contentRef.current!, queryRef.current, i18n);
     setShown((prev) => (prev.join() === next.join() ? prev : next));
-  }, [queryRef]);
+  }, [queryRef, i18n]);
 
   const restore = useCallback(() => {
     const content = contentRef.current!;
