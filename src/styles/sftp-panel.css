@@ -110,7 +110,7 @@
   white-space: nowrap;
   border: 1px solid var(--input-border);
   border-radius: 4px;
-  background: var(--bg-active);
+  background: var(--button-bg);
   font-size: calc(12px * var(--text-scale));
 }
 /* How the list is shown and its terminal, at the end of the row. */

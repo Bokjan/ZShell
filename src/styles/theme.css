@@ -20,6 +20,11 @@
   --bg-hover: #2a2d2e;
   --bg-active: #37373d;
   --border: #2b2b2b;
+  /* A button's face, apart from the selected and pressed states it used to share. */
+  --button-bg: var(--bg-active);
+  /* The chosen entry of a navigation list (the settings' sections). */
+  --nav-selected: var(--bg-active);
+  --nav-selected-text: var(--text);
   --input-border: #3c3c3c;
   --text: #cccccc;
   --text-muted: #9a9a9a;
@@ -115,6 +120,11 @@
   --bg-hover: #e8e8e8;
   --bg-active: #dcdcdc;
   --border: #e2e2e2;
+  /* On white a gray face reads as an old raised button: a white one, its border drawing it. */
+  --button-bg: #ffffff;
+  /* As the chosen scheme and segmented choices are marked in the same dialog. */
+  --nav-selected: var(--accent-soft);
+  --nav-selected-text: var(--accent);
   --input-border: #c8c8c8;
   --text: #1f1f1f;
   --text-muted: #5f5f5f;

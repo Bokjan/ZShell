@@ -287,7 +287,7 @@ input::-ms-reveal {
   padding: 5px 14px;
   border: 1px solid var(--input-border);
   border-radius: 4px;
-  background: var(--bg-active);
+  background: var(--button-bg);
 }
 .dialog footer button.primary {
   background: var(--accent-fill);
@@ -356,7 +356,7 @@ input::-ms-reveal {
   padding: 5px 10px;
   border: 1px solid var(--input-border);
   border-radius: 4px;
-  background: var(--bg-active);
+  background: var(--button-bg);
   font-size: calc(13px * var(--text-scale));
 }
 .dialog button.secondary:disabled {

@@ -74,7 +74,7 @@
   padding: 6px 14px;
   border: 1px solid var(--input-border);
   border-radius: 4px;
-  background: var(--bg-active);
+  background: var(--button-bg);
 }
 .unlock-panel button.primary {
   background: var(--accent-fill);

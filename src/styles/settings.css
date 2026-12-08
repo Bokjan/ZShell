@@ -69,7 +69,8 @@
   background: var(--bg-hover);
 }
 .settings-nav-list button.on {
-  background: var(--bg-active);
+  background: var(--nav-selected);
+  color: var(--nav-selected-text);
 }
 .settings-nav-list button:disabled {
   opacity: 0.4;
@@ -146,7 +147,7 @@
   padding: 5px 12px;
   border: 1px solid var(--input-border);
   border-radius: 4px;
-  background: var(--bg-active);
+  background: var(--button-bg);
   font-size: calc(12px * var(--text-scale));
 }
 .settings-dialog .row > button.danger {
