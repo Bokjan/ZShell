@@ -58,7 +58,10 @@ const renderers = new Set<Renderer>();
 const pendingReleases = new Map<Terminal, () => void>();
 let renewal: ReturnType<typeof setTimeout> | undefined;
 let clock = 0;
-/** Set once loading the addon failed before any had loaded: WebGL2 is unavailable, and trying again won't help. */
+/**
+ * Set while no addon has loaded and the last try failed: WebGL2 may be missing, or the GPU not
+ * ready yet as the app started (during a driver update, say).
+ */
 let unavailable = false;
 /** Set once an addon has loaded: a failure from then on means the GPU isn't back yet. */
 let loadedOnce = false;
@@ -98,16 +101,26 @@ function restoreEvicted() {
   ).forEach((renderer) => renderer.load());
 }
 
-/** Tries WebGL again for the terminals that ran out of tries after losing their contexts. */
+/**
+ * Tries WebGL again for the terminals that ran out of tries after losing their contexts. While
+ * none has loaded yet, the most recently used one tries alone, and the others follow once it
+ * works: WebGL2 may be missing for good, which a try in each would only confirm.
+ */
 function retryStalled() {
-  [...renderers].forEach((renderer) => renderer.retry());
+  const all = [...renderers];
+  if (unavailable) {
+    const latest = all.reduce<Renderer | undefined>((last, renderer) => (last && last.used > renderer.used ? last : renderer), undefined);
+    latest?.retry();
+    if (unavailable) return;
+  }
+  all.forEach((renderer) => renderer.retry());
 }
 
 /**
  * Draws the terminal with WebGL until the returned function is called, and with the DOM
- * renderer when WebGL is unavailable or while its context is lost (it is tried again a few
- * times, then on focus: after the computer sleeps, the system switches GPUs, or the driver is
- * updated).
+ * renderer while WebGL is unavailable (it is tried again when the window is focused or shown)
+ * or its context is lost (it is tried again a few times, then on focus: after the computer
+ * sleeps, the system switches GPUs, or the driver is updated).
  */
 export function drawWithWebgl(term: Terminal): () => void {
   if (!watchingWindow) {
@@ -130,7 +143,7 @@ export function drawWithWebgl(term: Terminal): () => void {
   let sized: ResizeObserver | undefined;
   // Drawing with the DOM renderer to leave the context to terminals used more recently.
   let evicted = false;
-  // The tries after a lost context are used up: tried again on focus.
+  // The tries after a lost context are used up, or WebGL is unavailable: tried again on focus.
   let stalled = false;
   // When it last tried again while stalled, in `performance.now()` time.
   let retriedAt = -Infinity;
@@ -152,7 +165,6 @@ export function drawWithWebgl(term: Terminal): () => void {
     used: 0,
     drawing: () => addon !== undefined,
     load() {
-      if (unavailable) return;
       const wasStalled = stalled;
       stalled = false;
       // Room for this one, unless the others were all used since (trying again after a lost
@@ -194,6 +206,7 @@ export function drawWithWebgl(term: Terminal): () => void {
         addon = webgl;
         loadedAt = performance.now();
         loadedOnce = true;
+        unavailable = false;
         // The new canvas is empty, and the terminal shows nothing until it is drawn. xterm.js
         // draws it on the next animation frame, which a shown tab's frame doesn't wait for: its
         // terminal is still paused until the IntersectionObserver reports it on screen, a frame
@@ -222,8 +235,10 @@ export function drawWithWebgl(term: Terminal): () => void {
           retryLater();
           return;
         }
+        // Before any has loaded, WebGL2 may be missing, and only a focus of the window tries again.
+        if (!wasStalled) console.warn("WebGL renderer unavailable, using DOM renderer", e);
         unavailable = true;
-        console.warn("WebGL renderer unavailable, using DOM renderer", e);
+        stalled = true;
       }
     },
     release() {
@@ -253,16 +268,18 @@ export function drawWithWebgl(term: Terminal): () => void {
     },
   };
   // A terminal drawing with the DOM renderer to make room takes a context again once focused
-  // (or once there is room, see `restoreEvicted`), and so does one that ran out of tries.
+  // (or once there is room, see `restoreEvicted`), and so does one that ran out of tries; while
+  // WebGL is unavailable, only a focus of the window tries again (see `retryStalled`).
   const focused = () => {
     renderer.used = ++clock;
     if (evicted) renderer.load();
-    else renderer.retry();
+    else if (!unavailable) renderer.retry();
   };
   term.element?.addEventListener("focusin", focused);
   renderer.used = ++clock;
   renderers.add(renderer);
-  renderer.load();
+  if (unavailable) stalled = true;
+  else renderer.load();
   return () => {
     term.element?.removeEventListener("focusin", focused);
     renderers.delete(renderer);
