@@ -39,6 +39,11 @@ interface Renderer {
  * update can keep the GPU away for longer.
  */
 const RETRY_MS = [1000, 5000, 30_000];
+/**
+ * How long a context must last for its loss to start the tries over: longer than they take,
+ * so that a context lost again soon after each try doesn't keep them going.
+ */
+const LASTING_MS = 60_000;
 
 const renderers = new Set<Renderer>();
 /** Releases put off until the effects of the commit that hid their terminals have run, by terminal. */
@@ -109,6 +114,8 @@ export function drawWithWebgl(term: Terminal): () => void {
   let addon: WebglAddon | undefined;
   let retry: ReturnType<typeof setTimeout> | undefined;
   let losses = 0;
+  // When the addon last loaded, in `performance.now()` time.
+  let loadedAt = 0;
   // The addon's context, while it is there to release.
   let gl: WebGL2RenderingContext | undefined;
   // Draws the canvas each time it changes size, which empties it.
@@ -149,6 +156,9 @@ export function drawWithWebgl(term: Terminal): () => void {
       try {
         webgl = new WebglAddon();
         webgl.onContextLoss(() => {
+          // After a context that lasted (until the computer slept again, say), the tries start
+          // over rather than go on from those the last loss used.
+          if (performance.now() - loadedAt >= LASTING_MS) losses = 0;
           gl = undefined;
           renderer.release();
           retryLater();
@@ -172,6 +182,7 @@ export function drawWithWebgl(term: Terminal): () => void {
         const added = [...(term.element?.querySelectorAll("canvas") ?? [])].filter((c) => !before.has(c));
         gl = added.map((c) => c.getContext("webgl2")).find((context) => context !== null) ?? undefined;
         addon = webgl;
+        loadedAt = performance.now();
         loadedOnce = true;
         // The new canvas is empty, and the terminal shows nothing until it is drawn. xterm.js
         // draws it on the next animation frame, which a shown tab's frame doesn't wait for: its
