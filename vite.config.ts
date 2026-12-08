@@ -10,15 +10,23 @@ const host = process.env.TAURI_DEV_HOST;
 
 /**
  * The year of the commit built, the last of the copyright's years in About ZShell: a version
- * built again later still says when it was made. This year without git (a source archive).
+ * built again later still says when it was made. This year without git (a source archive),
+ * with a warning: a git that fails (a checkout it calls of dubious ownership, say) would
+ * otherwise go unnoticed.
  */
 function commitYear(): number {
+  let year = NaN;
+  let error: unknown;
   try {
-    const year = execSync("git log -1 --format=%cd --date=format:%Y", { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
-    return Number(year.trim()) || new Date().getFullYear();
-  } catch {
-    return new Date().getFullYear();
+    year = Number(execSync("git log -1 --format=%cd --date=format:%Y", { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim());
+  } catch (e) {
+    error = e;
   }
+  if (Number.isInteger(year) && year > 0) return year;
+  const now = new Date().getFullYear();
+  const reason = error instanceof Error ? `: ${error.message.trim()}` : ".";
+  console.warn(`Could not get the commit's year from git, so the copyright runs to ${now}${reason}`);
+  return now;
 }
 
 // https://vite.dev/config/
