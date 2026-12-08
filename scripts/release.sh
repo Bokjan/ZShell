@@ -37,6 +37,14 @@ current_version() {
   grep -m1 '^version = ' "$manifest" | cut -d '"' -f 2
 }
 
+# The copyright's years for a release made today: from the first year to this one, as About
+# ZShell's run to the year of the commit built, which is the release commit `tag` makes.
+copyright_years() {
+  local year
+  year=$(date +%Y)
+  if ((year > first_year)); then echo "$first_year–$year"; else echo "$first_year"; fi
+}
+
 # Behind or apart from origin's main, the changelog would miss commits, and the push after
 # tagging would be refused.
 check_up_to_date() {
@@ -68,12 +76,10 @@ prepare() {
   # Rewrites the lock file's entry for the app without updating any dependency.
   cargo metadata --format-version 1 --manifest-path "$manifest" >/dev/null
 
-  # The copyright in the bundles (the Windows file properties, macOS's Info.plist) runs to the
-  # year of the release commit, as About ZShell's runs to the year of the commit built.
-  local year years
-  year=$(date +%Y)
-  years=$first_year
-  if ((year > first_year)); then years="$first_year–$year"; fi
+  # The copyright in the bundles (the Windows file properties, macOS's Info.plist); `tag`
+  # checks it again, in case the year has turned since.
+  local years
+  years=$(copyright_years)
   sed -E "s/(\"copyright\": \"Copyright © )[^ ]+ /\1$years /" "$conf" >"$conf.tmp"
   mv "$conf.tmp" "$conf"
   grep -q "\"copyright\": \"Copyright © $years " "$conf" || die "could not set the copyright's years in $conf"
@@ -110,6 +116,11 @@ $unexpected"
   unexpected=$(git diff -U0 -- "$conf" | grep -E '^[-+]([^-+]|$)' | grep -vE '^[-+] *"copyright": ' || true)
   [[ -z $unexpected ]] || die "$conf changed besides the copyright:
 $unexpected"
+  # Prepared last year, the bundles would say one year less than About ZShell, which takes the
+  # release commit's.
+  local years
+  years=$(copyright_years)
+  grep -q "\"copyright\": \"Copyright © $years " "$conf" || die "the copyright in $conf doesn't run to this year; make its years $years"
 
   # As CI runs them: with the lock files as they are.
   pnpm install --frozen-lockfile
