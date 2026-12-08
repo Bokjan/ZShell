@@ -78,6 +78,15 @@
 .settings-nav footer {
   margin-top: 0;
 }
+/* Below a line, in line with the text of the sections above. */
+.settings-nav-links {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 10px 8px 0;
+  border-top: 1px solid var(--border);
+}
 /* `position` makes it the sections' offset parent, which the navigation scrolls by. */
 .settings-content {
   position: relative;
@@ -136,6 +145,9 @@
 .settings-dialog button.link {
   align-self: flex-start;
   margin-top: -6px;
+}
+.settings-dialog .settings-nav-links button.link {
+  margin-top: 0;
 }
 .proxy-list {
   margin: 0;

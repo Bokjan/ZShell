@@ -7,6 +7,7 @@ import { chosenAction, matches } from "../lib/keymap";
 import { isKey } from "../lib/keys";
 import { isMac } from "../lib/platform";
 import { CLIPBOARD_LIMIT_MAX, DEFAULT_SETTINGS } from "../ipc/api";
+import { debugLog } from "../ipc/debugLog";
 import {
   useSettings,
   type FileSettings,
@@ -43,6 +44,8 @@ interface Props {
   localAllowed: boolean;
   /** What opened the settings, with the section to show; a new one shows its section too. */
   request: { section?: SectionId };
+  /** Opens About ZShell over the settings. */
+  onAbout(): void;
   onClose(): void;
 }
 
@@ -58,7 +61,7 @@ interface Place {
 /** Where the content was scrolled to when the settings were last closed, while the app runs (in this window). */
 let lastPlace: Place | null = null;
 
-export function SettingsDialog({ localAllowed, request, onClose }: Props) {
+export function SettingsDialog({ localAllowed, request, onAbout, onClose }: Props) {
   const { t } = useTranslation();
   const { shortcutRows, shellKeyLabels, shortcutLabel, formatList } = useLocale();
   const { settings, update } = useSettings();
@@ -278,6 +281,16 @@ export function SettingsDialog({ localAllowed, request, onClose }: Props) {
                 </li>
               ))}
             </ul>
+            {/* Not sections but what the app menu opens, for those who look here for the version
+                or the log: links rather than items of the list, which only scrolls. */}
+            <div className="settings-nav-links">
+              <button type="button" className="link" onClick={onAbout}>
+                {t("appMenu.items.about")}
+              </button>
+              <button type="button" className="link" onClick={debugLog.open}>
+                {t("appMenu.items.debugLog")}
+              </button>
+            </div>
             <footer>
               <button type="button" ref={resetRef} onClick={reset} onBlur={onResetBlur} title={t("settings.resetHint")}>
                 {resetArmed ? t("settings.resetConfirm") : t("settings.reset")}

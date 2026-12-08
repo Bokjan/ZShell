@@ -66,8 +66,8 @@ function App() {
   const { dispatch } = store;
   const activate = (key: number | null) => dispatch({ type: "activate", key });
   const { shellName, localAllowed, username, setAsideDialog } = useStartupInfo();
-  const settingsDialog = useSettingsDialog(localAllowed);
   const aboutDialog = useAboutDialog();
+  const settingsDialog = useSettingsDialog(localAllowed, aboutDialog.open);
   const importer = useImportDialog();
   // What closes panes and moves them between windows, made further down, hears the registry
   // through `sessions.on`.
