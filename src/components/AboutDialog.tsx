@@ -78,12 +78,8 @@ export function AboutDialog({ onClose }: { onClose(): void }) {
             {webview && (
               <p className="hint">
                 {copyable(t("about.webview", { name: webview.name, version: webview.version }))}
-                {webview.installed && (
-                  <>
-                    <br />
-                    {t("about.webviewInstalled", { version: webview.installed })}
-                  </>
-                )}
+                {/* Nothing to do but restart, which happens anyway: a note on hover. */}
+                {webview.installed && <HelpTip info text={t("about.webviewInstalled", { version: webview.installed })} />}
               </p>
             )}
             <p className="hint">{t("about.copyright")}</p>

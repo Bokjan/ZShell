@@ -194,6 +194,17 @@ export function HelpIcon({ size = 12 }: { size?: number }) {
   );
 }
 
+/** An "i" in a circle, for a note shown on hover. */
+export function InfoIcon({ size = 12 }: { size?: number }) {
+  return (
+    <Svg size={size} strokeWidth={1.3}>
+      <circle cx="8" cy="8" r="6.5" />
+      <path d="M8 7.2v4" />
+      <circle cx="8" cy="4.9" r="0.3" fill="currentColor" />
+    </Svg>
+  );
+}
+
 const ARROWS = {
   up: "M8 13V3M4 7l4-4 4 4",
   down: "M8 3v10M4 9l4 4 4-4",
