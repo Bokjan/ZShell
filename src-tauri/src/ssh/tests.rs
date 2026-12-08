@@ -506,3 +506,35 @@ async fn typing_reaches_the_shell_in_order() {
     shell.expect(&typed, (120, 40), false).await;
     shell.bridge.abort();
 }
+
+/// Since russh 0.66 the optional algorithms are behind features (see `Cargo.toml`), and one
+/// left out drops out of the offer without any build error: servers that allow only AES, the
+/// NIST curves or finite-field Diffie-Hellman could no longer be reached.
+#[test]
+fn preferred_algorithms() {
+    fn missing<T: AsRef<str>>(offered: &[T], wanted: &[&str]) -> Vec<String> {
+        let offered: Vec<&str> = offered.iter().map(AsRef::as_ref).collect();
+        wanted.iter().filter(|name| !offered.contains(name)).map(|name| name.to_string()).collect()
+    }
+    let preferred = russh::Preferred::default();
+    let kex = [
+        "mlkem768x25519-sha256",
+        "curve25519-sha256",
+        "curve25519-sha256@libssh.org",
+        "diffie-hellman-group-exchange-sha256",
+        "diffie-hellman-group18-sha512",
+        "diffie-hellman-group16-sha512",
+        "diffie-hellman-group14-sha256",
+        "kex-strict-c-v00@openssh.com",
+    ];
+    assert_eq!(missing(&preferred.kex, &kex), Vec::<String>::new());
+    let ciphers = ["chacha20-poly1305@openssh.com", "aes256-gcm@openssh.com", "aes256-ctr", "aes192-ctr", "aes128-ctr"];
+    assert_eq!(missing(&preferred.cipher, &ciphers), Vec::<String>::new());
+    let macs = ["hmac-sha2-512-etm@openssh.com", "hmac-sha2-256-etm@openssh.com", "hmac-sha2-512", "hmac-sha2-256"];
+    assert_eq!(missing(&preferred.mac, &macs), Vec::<String>::new());
+    let compression = ["none", "zlib@openssh.com"];
+    assert_eq!(missing(&preferred.compression, &compression), Vec::<String>::new());
+    let keys: Vec<String> = preferred.key.iter().map(ToString::to_string).collect();
+    let keys_wanted = ["ssh-ed25519", "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521", "rsa-sha2-512", "rsa-sha2-256"];
+    assert_eq!(missing(&keys, &keys_wanted), Vec::<String>::new());
+}

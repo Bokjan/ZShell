@@ -27,7 +27,25 @@ serde_json = { version = "1", features = ["raw_value"] }
 tokio = { version = "1.54.1", features = ["sync", "macros", "net", "time", "fs", "io-util", "process", "rt", "signal"] }
 tokio-util = "0.7"
 unicode-width = "0.2.2"
-russh = { version = "0.65.4", default-features = false, features = ["ring", "flate2", "rsa"] }
+# The default features but `aws-lc-rs` (ring is the crypto backend). Since 0.66 every optional
+# algorithm is behind a feature, and a missing one is silently left out of what is negotiated
+# (`ssh::tests::preferred_algorithms` checks the list).
+russh = { version = "0.66.1", default-features = false, features = [
+    "ring",
+    "flate2",
+    "cipher-aes-cbc",
+    "cipher-aes-ctr",
+    "cipher-aes-gcm",
+    "kex-dh",
+    "kex-ecdh",
+    "kex-mlkem",
+    "kex-mlkem-nistp",
+    "key-ecdsa",
+    "key-mldsa",
+    "key-rsa",
+    "key-encryption",
+    "hash-sha1",
+] }
 keyring = "4.2.0"
 uuid = { version = "1.27.0", features = ["v4"] }
 anyhow = "1.0.104"
