@@ -2,6 +2,32 @@
 
 Changes in each release, generated from the commit history with [git-cliff](https://git-cliff.org): what changed for users, then internal restructuring.
 
+## [3.19.0] - 2026-12-08
+
+### Features
+
+- The settings search also finds settings by their English names in any interface language, so that "font" or "scrollback" finds them in Chinese or Japanese too; a search may mix both languages.
+- About ZShell and Debug Log are listed below the settings' sections, besides the app menu.
+- About ZShell shows a newer WebView2 installed while the app runs as a note beside the web view's version, rather than on a line of its own, and its copyright runs to the year the version was made.
+
+### Bug Fixes
+
+- Terminals draw with WebGL again once the GPU is back, rather than with the slower DOM renderer until the app restarts or their tab is shown again: after an outage longer than the retries, such as a driver update, as soon as the terminal or the window is focused or shown; when the app started before the GPU was ready; and after several sleeps, as each lost context now starts the retries afresh.
+- Writing over a remote file (an upload, or saving a file edited from the file panel) replaces it in one step on servers that offer OpenSSH's posix-rename, so that a connection lost at that moment no longer leaves the original renamed aside beside the new file.
+- A file put in place as the connection is lost, or whose server answers late, is no longer reported as failed, nor uploaded again when the transfer resumes. A folder in the way of a file being written is no longer moved aside and hidden: the transfer fails, saying a folder is in the way.
+- SFTP sessions no longer end when a server sends a status code beyond SFTP v3's or extended attributes in a folder listing.
+- The debug log shows the date with each record's time, in the window, in copied lines and in what the filter matches.
+- In the light theme, the chosen settings section is marked in the accent color, also under the pointer, and plain buttons are white with their border rather than dark gray. The remove buttons of the known hosts dialog look like the other dialog buttons.
+
+### Performance
+
+- Folders with many entries list faster in the file panel, and their entries come in the server's order.
+
+### Internal
+
+- Local times (in session logs, log file names and crash reports) come from jiff rather than the unmaintained chrono; they read the same.
+- On Windows, the workaround that showed the pointer in a file dialog opened right after typing (`rz`, for example) is gone, as WebView2 157 no longer hides it there.
+
 ## [3.18.0] - 2026-11-19
 
 ### Features
