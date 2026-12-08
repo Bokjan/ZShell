@@ -29,8 +29,11 @@ interface Renderer {
   /** Releases the context to make room for another terminal's, until this one is focused or there is room again. */
   evict(): void;
   isEvicted(): boolean;
-  /** Whether its context was lost and the tries to get one back are used up. */
-  isStalled(): boolean;
+  /**
+   * Tries WebGL again if its context was lost and the tries to get one back are used up, unless
+   * it tried less than `RETRY_GAP_MS` ago.
+   */
+  retry(): void;
 }
 
 /**
@@ -44,6 +47,11 @@ const RETRY_MS = [1000, 5000, 30_000];
  * so that a context lost again soon after each try doesn't keep them going.
  */
 const LASTING_MS = 60_000;
+/**
+ * The least time between two tries of a stalled terminal: focusing the window also focuses
+ * the terminal that had the focus, and showing it can focus it too, each one more try.
+ */
+const RETRY_GAP_MS = 1000;
 
 const renderers = new Set<Renderer>();
 /** Releases put off until the effects of the commit that hid their terminals have run, by terminal. */
@@ -92,7 +100,7 @@ function restoreEvicted() {
 
 /** Tries WebGL again for the terminals that ran out of tries after losing their contexts. */
 function retryStalled() {
-  [...renderers].filter((renderer) => renderer.isStalled()).forEach((renderer) => renderer.load());
+  [...renderers].forEach((renderer) => renderer.retry());
 }
 
 /**
@@ -124,6 +132,8 @@ export function drawWithWebgl(term: Terminal): () => void {
   let evicted = false;
   // The tries after a lost context are used up: tried again on focus.
   let stalled = false;
+  // When it last tried again while stalled, in `performance.now()` time.
+  let retriedAt = -Infinity;
   const pages = new Set<HTMLCanvasElement>();
   // After a lost context: tries WebGL again later, while tries are left.
   const retryLater = () => {
@@ -235,13 +245,19 @@ export function drawWithWebgl(term: Terminal): () => void {
       evicted = true;
     },
     isEvicted: () => evicted,
-    isStalled: () => stalled,
+    retry() {
+      const now = performance.now();
+      if (!stalled || now - retriedAt < RETRY_GAP_MS) return;
+      retriedAt = now;
+      renderer.load();
+    },
   };
   // A terminal drawing with the DOM renderer to make room takes a context again once focused
   // (or once there is room, see `restoreEvicted`), and so does one that ran out of tries.
   const focused = () => {
     renderer.used = ++clock;
-    if (evicted || stalled) renderer.load();
+    if (evicted) renderer.load();
+    else renderer.retry();
   };
   term.element?.addEventListener("focusin", focused);
   renderer.used = ++clock;
