@@ -36,7 +36,7 @@
   "devDependencies": {
     "@babel/core": "^7.29.19",
     "@rolldown/plugin-babel": "^0.3.2",
-    "@tauri-apps/cli": "^2.13.0",
+    "@tauri-apps/cli": "^2.13.1",
     "@types/babel__core": "^7.20.5",
     "@types/react": "^19.3.3",
     "@types/react-dom": "^19.3.0",
