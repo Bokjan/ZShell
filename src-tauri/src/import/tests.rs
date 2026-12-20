@@ -263,9 +263,10 @@ fn plan_shares_one_proxy_per_command() {
 
 #[test]
 fn parses_addresses() {
-    assert_eq!(parse_listen("8080"), Some((String::new(), 8080)));
-    assert_eq!(parse_listen("*:8080"), Some(("*".into(), 8080)));
-    assert_eq!(parse_listen(":8080"), Some(("*".into(), 8080)));
+    assert_eq!(listen(&ForwardListen::Port(8080)), Some((String::new(), 8080)));
+    assert_eq!(listen(&ForwardListen::Host { host: "*".into(), port: 8080 }), Some(("*".into(), 8080)));
+    assert_eq!(listen(&ForwardListen::Host { host: String::new(), port: 8080 }), Some(("*".into(), 8080)));
+    assert_eq!(listen(&ForwardListen::UnixSocket("/tmp/socket".into())), None);
     assert_eq!(parse_host_port("[::1]:22"), Some(("::1".into(), 22)));
     assert_eq!(parse_host_port("db/5432"), Some(("db".into(), 5432)));
     assert_eq!(split_destination("ops@jump:2222"), (Some("ops".into()), "jump".into(), Some(2222)));
@@ -276,6 +277,11 @@ fn parses_addresses() {
     assert_eq!(split_destination("[::1]"), (None, "::1".into(), None));
     assert_eq!(expand_host_tokens("%h.corp%%", "db"), "db.corp%");
     assert_eq!(stdio_forward_host("ssh -W %h:%p jump").as_deref(), Some("jump"));
+    assert_eq!(stdio_forward_host("ssh -W \"%h:%p\" 'jump'").as_deref(), Some("jump"));
+    assert_eq!(without_comment("nc %h %p # via nc"), "nc %h %p");
+    assert_eq!(without_comment("# only a comment"), "");
+    assert_eq!(without_comment("sh -c \"nc %h %p # kept\" #gone"), "sh -c \"nc %h %p # kept\"");
+    assert_eq!(without_comment("nc 'a #b' a#b a\\ #b"), "nc 'a #b' a#b a\\ #b");
     assert_eq!(stdio_forward_host("/usr/bin/ssh -l ops -p 2222 jump -W [%h]:%p").as_deref(), Some("ops@jump:2222"));
     assert_eq!(stdio_forward_host("ssh -W %h:%p ops@::1 -p 2").as_deref(), Some("ops@[::1]:2"));
     assert_eq!(stdio_forward_host("ssh -W %h:%p ops@::1").as_deref(), Some("ops@[::1]"));
@@ -308,4 +314,193 @@ fn reads_an_option_for_a_host_as_openssh() {
     let mut text = String::new();
     preprocess(&path, &user_dir(), 0, &mut text).unwrap();
     assert_eq!(option_in(&text, "HashKnownHosts", "a"), None);
+}
+
+/// Every `LocalForward` and `DynamicForward` is imported, with those of `Host *`; a rule
+/// given in both is imported once.
+#[test]
+fn imports_every_forward_once() {
+    let (_dir, path) = write_config(
+        "Host web\n  LocalForward 15432 localhost:5432\n  LocalForward 16379 localhost:6379\n  DynamicForward 1080\n  DynamicForward :1081\n\
+         Host *\n  LocalForward 15432 localhost:5432\n  RemoteForward 9000 localhost:3000\n",
+    );
+    let candidates = scan(&path, &[]).unwrap().candidates;
+    let forwards: Vec<_> =
+        candidates[0].forwards.iter().map(|f| (f.kind, f.bind_host.as_str(), f.bind_port, f.target_host.as_str(), f.target_port)).collect();
+    assert_eq!(
+        forwards,
+        [
+            (ForwardKind::Local, "", 15432, "localhost", 5432),
+            (ForwardKind::Local, "", 16379, "localhost", 6379),
+            (ForwardKind::Remote, "", 9000, "localhost", 3000),
+            (ForwardKind::Dynamic, "", 1080, "", 0),
+            (ForwardKind::Dynamic, "*", 1081, "", 0),
+        ]
+    );
+    assert!(candidates[0].skipped.is_empty(), "{:?}", candidates[0].skipped);
+}
+
+/// `ClearAllForwardings yes` leaves out every forward, also those of other blocks.
+#[test]
+fn clears_all_forwardings() {
+    let (_dir, path) = write_config("Host web\n  ClearAllForwardings yes\nHost *\n  LocalForward 15432 localhost:5432\n");
+    let candidates = scan(&path, &[]).unwrap().candidates;
+    assert!(candidates[0].forwards.is_empty());
+}
+
+/// Forwards to or from a Unix socket aren't imported, `host/port` included (OpenSSH reads it
+/// as a socket path), nor remote SOCKS forwards.
+#[test]
+fn reports_socket_forwards_as_skipped() {
+    let (_dir, path) = write_config(
+        "Host web\n  LocalForward 15432 localhost/5432\n  RemoteForward /tmp/remote.sock localhost:22\n  DynamicForward /tmp/socks.sock\n\
+         Host db\n  RemoteForward 1080\n",
+    );
+    let candidates = scan(&path, &[]).unwrap().candidates;
+    assert!(candidates.iter().all(|c| c.forwards.is_empty()));
+    assert_eq!(candidates[0].skipped, ["LocalForward", "RemoteForward", "DynamicForward"]);
+    assert_eq!(candidates[1].skipped, ["RemoteForward"]);
+}
+
+/// In a block, the first value of an option wins, as in OpenSSH.
+#[test]
+fn takes_the_first_value_in_a_block() {
+    let (_dir, path) = write_config("Host web\n  User one\n  User two\n  Port 2201\n  Port 2202\n");
+    let candidates = scan(&path, &[]).unwrap().candidates;
+    assert_eq!((candidates[0].username.as_str(), candidates[0].port), ("one", 2201));
+}
+
+/// Options that aren't imported are reported, but not when they are turned off.
+#[test]
+fn reports_options_not_imported_unless_off() {
+    let (_dir, path) = write_config(
+        "Host off\n  ForwardX11 no\n  RemoteCommand none\n  LocalCommand NONE\n  PKCS11Provider none\n  ForwardAgent no\n\
+         Host on\n  ForwardX11 yes\n  RemoteCommand tmux attach\n  PKCS11Provider /usr/lib/p11.so\n  IdentityAgent none\n\
+         Host socket\n  ForwardAgent /run/agent.sock\n\
+         Host alias\n  HostKeyAlias other\n  LocalCommand echo hi\n\
+         Host env\n  ForwardAgent $SSH_AUTH_SOCK\nHost braces\n  ForwardAgent ${SSH_AUTH_SOCK}\n",
+    );
+    let candidates = scan(&path, &[]).unwrap().candidates;
+    assert!(candidates[0].skipped.is_empty(), "{:?}", candidates[0].skipped);
+    assert_eq!(candidates[1].skipped, ["ForwardX11", "RemoteCommand", "IdentityAgent", "PKCS11Provider"]);
+    assert!(!candidates[2].forward_agent);
+    assert_eq!(candidates[2].skipped, ["ForwardAgent"]);
+    assert_eq!(candidates[3].skipped, ["LocalCommand", "HostKeyAlias"]);
+    // The agent of `SSH_AUTH_SOCK` is the one forwarded by `yes`.
+    assert!(candidates[4..].iter().all(|c| c.forward_agent && c.skipped.is_empty()));
+}
+
+/// `SetEnv` names a session can't have are left out and reported, rather than failing the
+/// import.
+#[test]
+fn leaves_out_invalid_env_names() {
+    let (_dir, path) = write_config("Host web\n  SetEnv GOOD=1 =empty \"A B=c\" GOOD=2\n");
+    let candidates = scan(&path, &[]).unwrap().candidates;
+    assert_eq!(candidates[0].skipped, ["SetEnv"]);
+    let (_, profiles) = plan(&open(&path, None).unwrap(), &["web".to_owned()], &[], &[]).unwrap();
+    let env: Vec<_> = profiles[0].ssh().unwrap().env.iter().map(|v| (v.name.as_str(), v.value.as_str())).collect();
+    assert_eq!(env, [("GOOD", "1")]);
+}
+
+/// A line whose value can't be read is left out and reported for the hosts of its block,
+/// rather than failing the import; the rest is imported.
+#[test]
+fn leaves_out_lines_with_invalid_values() {
+    let (_dir, path) = write_config(
+        "Compression maybe\nHost web\n  port abc\n  PORT\n  User alice\n  ServerAliveInterval soon\n\
+         Host db\n  HostName db.internal\n  Port 2222\n",
+    );
+    let scan = scan(&path, &[]).unwrap();
+    let (web, db) = (&scan.candidates[0], &scan.candidates[1]);
+    assert_eq!((web.username.as_str(), web.port, web.keepalive_interval), ("alice", 22, 30));
+    assert_eq!(web.skipped, ["Compression", "Port", "ServerAliveInterval"]);
+    assert_eq!((db.host.as_str(), db.port), ("db.internal", 2222));
+    assert_eq!(db.skipped, ["Compression"]);
+    // The digest is of the file as written, so the import goes ahead.
+    let opened = open(&path, Some(&scan.digest)).unwrap();
+    assert!(plan(&opened, &["web".to_owned(), "db".to_owned()], &[], &[]).is_ok());
+}
+
+/// Invalid lines in an included file belong to the block they are in there; those in a
+/// `Match` block are reported for every host, as `Match` is.
+#[test]
+fn reports_invalid_lines_in_includes_and_match_blocks() {
+    let (dir, path) = write_config("");
+    let included = dir.0.join("included");
+    std::fs::write(&included, "Host db\n  Port abc\nMatch user root\n  ServerAliveInterval soon\n").unwrap();
+    std::fs::write(&path, format!("Host web\n  User alice\nInclude {}\n", included.display())).unwrap();
+    let candidates = scan(&path, &[]).unwrap().candidates;
+    let skipped: Vec<_> = candidates.iter().map(|c| (c.alias.as_str(), c.skipped.clone())).collect();
+    assert_eq!(
+        skipped,
+        [
+            ("web", vec!["ServerAliveInterval".to_owned(), "Match".to_owned()]),
+            ("db", vec!["Port".to_owned(), "ServerAliveInterval".to_owned(), "Match".to_owned()])
+        ]
+    );
+}
+
+/// A `Host` line that can't be read still fails the import: leaving it out would put its
+/// options in the block before.
+#[test]
+fn refuses_an_invalid_host_line() {
+    for config in ["Host\n  User alice\n", "Host web\n  User alice\nHost\n  User bob\n"] {
+        let (_dir, path) = write_config(config);
+        assert_eq!(scan(&path, &[]).unwrap_err().code(), "import.parseFailed", "{config}");
+    }
+}
+
+/// ssh2-config keeps the rest of a `ProxyCommand` line, comment included; the command is
+/// imported without it.
+#[test]
+fn leaves_comments_out_of_proxy_commands() {
+    let (_dir, path) = write_config(
+        "Host off\n  ProxyCommand none # disabled\nHost old\n  ProxyCommand ssh -W %h:%p jump # via jump\n\
+         Host nc\n  ProxyCommand nc %h %p # plain\n",
+    );
+    let candidates = scan(&path, &[]).unwrap().candidates;
+    assert_eq!((candidates[0].proxy_command.as_deref(), candidates[0].jump_hosts.as_slice()), (None, [].as_slice()));
+    assert_eq!((candidates[1].proxy_command.as_deref(), candidates[1].jump_hosts.as_slice()), (None, ["jump".to_owned()].as_slice()));
+    assert_eq!(candidates[2].proxy_command.as_deref(), Some("nc %h %p"));
+}
+
+/// An invalid line is reported for the hosts its block's patterns select, and none other: a
+/// comment on the `Host` line is not a pattern.
+#[test]
+fn reports_invalid_lines_for_the_hosts_of_their_block() {
+    let (_dir, path) = write_config(
+        "Host a b\n  Port abc\nHost * !a\n  ServerAliveInterval soon\nHost web # see prod\n  Compression maybe\n\
+         Host prod\n  User p\n",
+    );
+    let candidates = scan(&path, &[]).unwrap().candidates;
+    let skipped: Vec<_> = candidates.iter().map(|c| (c.alias.as_str(), c.skipped.join(" "))).collect();
+    assert_eq!(
+        skipped,
+        [
+            ("a", "Port".into()),
+            ("b", "Port ServerAliveInterval".into()),
+            ("web", "ServerAliveInterval Compression".into()),
+            ("prod", "ServerAliveInterval".into())
+        ]
+    );
+}
+
+/// Invalid lines are found also when written `Key=Value`, and in a file with CRLF line ends.
+#[test]
+fn leaves_out_invalid_lines_however_written() {
+    for config in ["Host web\n  Port=abc\n  User alice\n", "Host web\r\n  Port abc\r\n  User alice\r\n"] {
+        let (_dir, path) = write_config(config);
+        let candidates = scan(&path, &[]).unwrap().candidates;
+        assert_eq!((candidates[0].username.as_str(), candidates[0].port), ("alice", 22), "{config:?}");
+        assert_eq!(candidates[0].skipped, ["Port"], "{config:?}");
+    }
+}
+
+/// A forward with the default address and the same one with it written out are imported once.
+#[test]
+fn imports_a_forward_written_two_ways_once() {
+    let (_dir, path) = write_config("Host web\n  LocalForward 8080 h:80\nHost *\n  LocalForward 127.0.0.1:8080 h:80\n");
+    assert_eq!(scan(&path, &[]).unwrap().candidates[0].forwards.len(), 1);
+    let (_, profiles) = plan(&open(&path, None).unwrap(), &["web".to_owned()], &[], &[]).unwrap();
+    assert_eq!(profiles[0].forwards().len(), 1);
 }

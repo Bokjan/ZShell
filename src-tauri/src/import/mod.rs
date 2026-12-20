@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
-use ssh2_config::{HostParams, ParseRule, RemoteForwardDestination, RemoteForwardListen, SshConfig};
+use ssh2_config::{ForwardAgent, ForwardDestination, ForwardListen, HostParams, ParseRule, SshConfig};
 use ts_rs::TS;
 
 use crate::error::{Error, Result};
@@ -17,8 +17,8 @@ use crate::model::{local_username, AuthMethod, Connection, EnvVar, Profile, Remo
 use crate::model::{ForwardKind, ForwardRule, ALL_ADDRESSES};
 use crate::model::{Proxy, ProxyKind};
 
-/// Options that change how `ssh` connects but are not imported, reported per host.
-const NOTABLE_UNSUPPORTED: &[&str] = &["forwardx11", "remotecommand", "localcommand", "hostkeyalias", "identityagent", "pkcs11provider"];
+mod sanitize;
+use sanitize::{sanitize, Invalid};
 
 /// A host found in the config, as it would be imported.
 #[derive(Debug, Serialize, TS)]
@@ -65,11 +65,18 @@ pub struct Scan {
 }
 
 pub fn scan(path: &Path, existing: &[Profile]) -> Result<Scan> {
-    let Opened { config, has_match, digest } = open(path, None)?;
+    let Opened { config, has_match, invalid, digest } = open(path, None)?;
     let mut candidates: Vec<Candidate> = aliases(&config).into_iter().map(|alias| candidate(&config, alias, existing)).collect();
-    // A `Match` block may apply to any host.
-    if has_match {
-        candidates.iter_mut().for_each(|candidate| candidate.skipped.push("Match".to_owned()));
+    for candidate in &mut candidates {
+        for group in &invalid {
+            if group.block.as_deref().is_none_or(|block| host_line_matches(block, &candidate.alias)) {
+                group.keywords.iter().for_each(|keyword| skip(&mut candidate.skipped, keyword));
+            }
+        }
+        // A `Match` block may apply to any host.
+        if has_match {
+            skip(&mut candidate.skipped, "Match");
+        }
     }
     Ok(Scan { candidates, digest })
 }
@@ -79,6 +86,8 @@ pub struct Opened {
     config: SshConfig,
     /// Whether it has `Match` blocks, which are not imported.
     has_match: bool,
+    /// Options left out because ssh2-config can't read their value, by block (see [`sanitize`]).
+    invalid: Vec<Invalid>,
     /// Of the text read, the files it includes inlined (SHA-256, in hex).
     digest: String,
 }
@@ -96,10 +105,12 @@ pub fn open(path: &Path, digest: Option<&str>) -> Result<Opened> {
     if digest.is_some_and(|digest| digest != read) {
         return Err(Error::new("import.fileChanged").param("path", path.display()));
     }
+    // The digest is of the text as read: sanitizing it gives the same text each time.
+    let (text, invalid) = sanitize(&text);
     let config = SshConfig::default()
-        .parse(&mut text.as_bytes(), ParseRule::ALLOW_UNKNOWN_FIELDS | ParseRule::ALLOW_UNSUPPORTED_FIELDS)
+        .parse(&mut text.as_bytes(), ParseRule::ALLOW_UNKNOWN_FIELDS)
         .map_err(|e| Error::new("import.parseFailed").param("path", path.display()).detail(e))?;
-    Ok(Opened { config, has_match, digest: read })
+    Ok(Opened { config, has_match, invalid, digest: read })
 }
 
 /// The proxies and profiles to add for importing `selected` from the config (see [`open`]),
@@ -215,13 +226,14 @@ const MAX_INCLUDE_DEPTH: usize = 16;
 const SKIPPED_MATCH: &str = "Host *.zshell-skipped-match.invalid";
 
 /// Appends the config at `path` to `out` as ssh2-config is to read it, and returns whether it
-/// has a `Match` block. ssh2-config doesn't know `Match` and would apply the options under it
-/// to the `Host` block before (importing a host with another user or jump host), so each
-/// `Match` line becomes a `Host` line matching nothing. `Include`d files are inlined here,
-/// which is how OpenSSH reads them, so that theirs are seen too; none is left for
-/// ssh2-config, which follows them with no limit (a file that includes itself would overflow
-/// the stack). Relative `Include`s are in `dir`: `~/.ssh` for the user's config, `/etc/ssh`
-/// for the system's.
+/// has a `Match` block. Import doesn't decide `Match` criteria (ssh2-config would need a hook
+/// to run `exec` and others, and `host` or `user` would be decided for the host being
+/// imported rather than the session it becomes), so each `Match` line becomes a `Host` line
+/// matching nothing and the hosts report `Match` as not imported. `Include`d files are
+/// inlined here, as OpenSSH reads them, rather than left to ssh2-config: their text goes into
+/// the digest, they nest no deeper than OpenSSH allows, network paths can be refused, and
+/// [`option_in`] reads them too. Relative `Include`s are in `dir`: `~/.ssh` for the user's
+/// config, `/etc/ssh` for the system's.
 fn preprocess(path: &Path, dir: &Path, depth: usize, out: &mut String) -> Result<bool> {
     preprocess_with(path, dir, depth, true, out)
 }
@@ -277,11 +289,11 @@ fn keyword(line: &str) -> &str {
     line.trim_start().split(|c: char| c.is_whitespace() || c == '=').next().unwrap_or_default()
 }
 
-/// The arguments after a config line's keyword, without quotes.
+/// The arguments after a config line's keyword, without quotes, up to a `#` comment.
 fn arguments(line: &str) -> impl Iterator<Item = &str> {
     let trimmed = line.trim_start();
     let rest = trimmed[keyword(line).len()..].trim_start_matches(|c: char| c.is_whitespace() || c == '=');
-    rest.split_whitespace().map(|arg| arg.trim_matches('"'))
+    rest.split_whitespace().take_while(|arg| !arg.starts_with('#')).map(|arg| arg.trim_matches('"'))
 }
 
 /// The user's folder of OpenSSH files, where relative `Include`s of their config are.
@@ -314,20 +326,25 @@ fn option_in(text: &str, name: &str, host: &str) -> Option<String> {
     for line in text.lines() {
         let key = keyword(line);
         if key.eq_ignore_ascii_case("host") {
-            // A negated pattern that matches rules the block out, whatever else matches.
-            let (mut matched, mut negated) = (false, false);
-            for pattern in arguments(line) {
-                match pattern.strip_prefix('!') {
-                    Some(pattern) => negated |= glob_matches(pattern, host),
-                    None => matched |= glob_matches(pattern, host),
-                }
-            }
-            applies = matched && !negated;
+            applies = host_line_matches(line, host);
         } else if applies && key.eq_ignore_ascii_case(name) {
             return arguments(line).next().map(str::to_owned);
         }
     }
     None
+}
+
+/// Whether the block a `Host` line starts applies to `host`: one of its patterns matches it
+/// and no negated one does, whatever else matches.
+fn host_line_matches(line: &str, host: &str) -> bool {
+    let (mut matched, mut negated) = (false, false);
+    for pattern in arguments(line) {
+        match pattern.strip_prefix('!') {
+            Some(pattern) => negated |= glob_matches(pattern, host),
+            None => matched |= glob_matches(pattern, host),
+        }
+    }
+    matched && !negated
 }
 
 /// Whether `pattern` (with `*` and `?`) matches all of `host`, ignoring case.
@@ -394,17 +411,17 @@ fn candidate(config: &SshConfig, alias: String, existing: &[Profile]) -> Candida
     let mut skipped = Vec::new();
     let forwards = forwards(&params, &mut skipped);
     if identity_files.len() > 1 {
-        skipped.push("IdentityFile".to_owned());
+        skip(&mut skipped, "IdentityFile");
     }
     if params.certificate_file.is_some() {
-        skipped.push("CertificateFile".to_owned());
+        skip(&mut skipped, "CertificateFile");
     }
     // OpenSSH uses whichever of ProxyJump and ProxyCommand comes first; the parser doesn't
     // keep the order, so ProxyJump wins.
-    let command = params.unsupported_fields.get("proxycommand").map(|args| args.join(" "));
-    let proxy_command = match command.filter(|command| !command.eq_ignore_ascii_case("none")) {
+    let command = params.proxy_command.as_deref().map(without_comment).filter(|command| !command.is_empty());
+    let proxy_command = match command.filter(|command| !command.eq_ignore_ascii_case("none")).map(str::to_owned) {
         Some(_) if !jump_hosts.is_empty() => {
-            skipped.push("ProxyCommand".to_owned());
+            skip(&mut skipped, "ProxyCommand");
             None
         }
         Some(command) => match stdio_forward_host(&command) {
@@ -416,13 +433,35 @@ fn candidate(config: &SshConfig, alias: String, existing: &[Profile]) -> Candida
         },
         None => None,
     };
-    let forward_agent = params.forward_agent == Some(true);
-    let env = params.unsupported_fields.get("setenv").map(|args| set_env(args, &mut skipped)).unwrap_or_default();
-    if params.unsupported_fields.contains_key("sendenv") {
-        skipped.push("SendEnv".to_owned());
+    // Forwarding another agent than the one ZShell uses (a socket path) is not imported.
+    let forward_agent = match &params.forward_agent {
+        Some(ForwardAgent::Yes) => true,
+        Some(ForwardAgent::Socket(socket)) if matches!(socket.as_str(), "$SSH_AUTH_SOCK" | "${SSH_AUTH_SOCK}") => true,
+        None | Some(ForwardAgent::No) => false,
+        Some(_) => {
+            skip(&mut skipped, "ForwardAgent");
+            false
+        }
+    };
+    let env = params.set_env.as_ref().map(|set_env| env_vars(&set_env.0, &mut skipped)).unwrap_or_default();
+    if !params.send_env.is_empty() {
+        skip(&mut skipped, "SendEnv");
     }
-    skipped
-        .extend(NOTABLE_UNSUPPORTED.iter().filter(|field| params.unsupported_fields.contains_key(**field)).map(|field| field.to_string()));
+    // Options that change how `ssh` connects but are not imported. `none` is the same as not
+    // setting the commands and the provider; `IdentityAgent none` (no agent) and a
+    // `HostKeyAlias` of any name still change it.
+    let set = |value: &Option<String>| value.as_deref().is_some_and(|value| !value.eq_ignore_ascii_case("none"));
+    let notable = [
+        ("ForwardX11", params.forward_x11 == Some(true)),
+        ("RemoteCommand", set(&params.remote_command)),
+        ("LocalCommand", set(&params.local_command)),
+        ("HostKeyAlias", params.host_key_alias.is_some()),
+        ("IdentityAgent", params.identity_agent.is_some()),
+        ("PKCS11Provider", set(&params.pkcs11_provider)),
+    ];
+    for (name, _) in notable.into_iter().filter(|(_, notable)| *notable) {
+        skip(&mut skipped, name);
+    }
 
     // Only SSH sessions: a Telnet session with the same name must not become a jump host.
     let existing = existing
@@ -449,88 +488,99 @@ fn candidate(config: &SshConfig, alias: String, existing: &[Profile]) -> Candida
     }
 }
 
-/// `SetEnv NAME=value ...`, with the quotes of `NAME="a value"` removed. Entries without a
-/// name are reported as skipped.
-fn set_env(args: &[String], skipped: &mut Vec<String>) -> Vec<EnvVar> {
-    let mut vars = Vec::new();
-    for arg in args {
-        let mut text = String::new();
-        let mut chars = arg.chars();
-        while let Some(c) = chars.next() {
-            match c {
-                '"' => {}
-                '\\' => text.extend(chars.next()),
-                c => text.push(c),
-            }
-        }
-        match text.split_once('=') {
-            Some((name, value)) if !name.is_empty() => vars.push(EnvVar { name: name.to_owned(), value: value.to_owned() }),
-            _ => skipped.push("SetEnv".to_owned()),
-        }
+/// Adds `name` to the options reported as not imported, if it isn't there yet.
+fn skip(skipped: &mut Vec<String>, name: &str) {
+    if !skipped.iter().any(|skipped| skipped.eq_ignore_ascii_case(name)) {
+        skipped.push(name.to_owned());
     }
-    vars
 }
 
-/// Forwarding rules from `LocalForward`, `RemoteForward` and `DynamicForward`; Unix socket
-/// forwards are reported as skipped. The parser keeps only the last `LocalForward` and
-/// `DynamicForward` of each host block.
-fn forwards(params: &HostParams, skipped: &mut Vec<String>) -> Vec<ForwardRule> {
-    let mut rules = Vec::new();
-    let rule = |kind, (bind_host, bind_port): (String, u16), (target_host, target_port): (String, u16)| ForwardRule {
-        id: String::new(),
-        kind,
-        bind_host,
-        bind_port,
-        target_host,
-        target_port,
-        description: String::new(),
-        auto_start: false,
-    };
-    if let Some(args) = params.unsupported_fields.get("localforward") {
-        match (args.first().and_then(|a| parse_listen(a)), args.get(1).and_then(|a| parse_host_port(a))) {
-            (Some(listen), Some(target)) => rules.push(rule(ForwardKind::Local, listen, target)),
-            _ => skipped.push("LocalForward".to_owned()),
+/// The variables of `SetEnv` (unquoted by the parser, the first of a name kept). Names a
+/// session can't have (empty, or with a space, `=` or NUL) are reported as skipped.
+fn env_vars(vars: &[(String, String)], skipped: &mut Vec<String>) -> Vec<EnvVar> {
+    let valid = |name: &str| !name.is_empty() && !name.contains(['=', '\0']) && !name.chars().any(char::is_whitespace);
+    let mut env = Vec::new();
+    for (name, value) in vars {
+        if valid(name) {
+            env.push(EnvVar { name: name.clone(), value: value.clone() });
+        } else {
+            skip(skipped, "SetEnv");
         }
+    }
+    env
+}
+
+/// Forwarding rules from `LocalForward`, `RemoteForward` and `DynamicForward`, those of every
+/// block that applies (`Host *` too), as in `ssh`; none with `ClearAllForwardings yes`. A rule
+/// given in more than one block (or once with the default address and once without) is
+/// imported once. Rules with a Unix socket at either end, also `host/port` (which OpenSSH
+/// reads as a socket path), and remote SOCKS forwards (no target) are reported as skipped.
+fn forwards(params: &HostParams, skipped: &mut Vec<String>) -> Vec<ForwardRule> {
+    if params.clear_all_forwardings == Some(true) {
+        return Vec::new();
+    }
+    let mut rules: Vec<ForwardRule> = Vec::new();
+    let mut seen = HashSet::new();
+    let mut add = |kind, name, listen: Option<(String, u16)>, target: Option<(String, u16)>| match listen.zip(target) {
+        Some(((bind_host, bind_port), (target_host, target_port))) => {
+            let rule = ForwardRule {
+                id: String::new(),
+                kind,
+                bind_host,
+                bind_port,
+                target_host,
+                target_port,
+                description: String::new(),
+                auto_start: false,
+            };
+            if seen.insert(forward_key(&rule)) {
+                rules.push(rule);
+            }
+        }
+        None => skip(skipped, name),
+    };
+    for forward in &params.local_forward {
+        add(ForwardKind::Local, "LocalForward", listen(&forward.listen), destination(&forward.destination));
     }
     for forward in &params.remote_forward {
-        let listen = match &forward.listen {
-            RemoteForwardListen::Port(port) => Some((String::new(), *port)),
-            // An empty bind address here means loopback; every address is `*`, as in OpenSSH.
-            RemoteForwardListen::Host { host, port } if host.is_empty() => Some((ALL_ADDRESSES.to_owned(), *port)),
-            RemoteForwardListen::Host { host, port } => Some((host.clone(), *port)),
-            RemoteForwardListen::UnixSocket(_) => None,
-        };
-        match (listen, &forward.destination) {
-            (Some(listen), Some(RemoteForwardDestination::Host { host, port })) => {
-                rules.push(rule(ForwardKind::Remote, listen, (host.clone(), *port)));
-            }
-            _ => skipped.push("RemoteForward".to_owned()),
-        }
+        add(ForwardKind::Remote, "RemoteForward", listen(&forward.listen), forward.destination.as_ref().and_then(destination));
     }
-    if let Some(args) = params.unsupported_fields.get("dynamicforward") {
-        match args.first().and_then(|a| parse_listen(a)) {
-            Some(listen) => rules.push(rule(ForwardKind::Dynamic, listen, (String::new(), 0))),
-            None => skipped.push("DynamicForward".to_owned()),
-        }
+    for forward in &params.dynamic_forward {
+        add(ForwardKind::Dynamic, "DynamicForward", listen(forward), Some((String::new(), 0)));
     }
-    skipped.dedup();
     rules
 }
 
-/// `port` (loopback), `host:port` or `[v6]:port`; an empty or `*` host means every address
-/// (`*`, as the rule keeps it).
-fn parse_listen(text: &str) -> Option<(String, u16)> {
-    match text.parse::<u16>() {
-        Ok(port) => Some((String::new(), port)),
-        Err(_) => {
-            let (host, port) = parse_host_port(text)?;
-            Some((if host.is_empty() { ALL_ADDRESSES.to_owned() } else { host }, port))
-        }
+/// What makes two forwarding rules the same: their kind, where they listen, with the default
+/// address filled in as normalizing does (`8080` is `127.0.0.1:8080`), and where they connect.
+fn forward_key(rule: &ForwardRule) -> (u8, String, u16, String, u16) {
+    let rule = rule.clone().normalize().unwrap_or_else(|_| rule.clone());
+    (rule.kind as u8, rule.bind_host, rule.bind_port, rule.target_host, rule.target_port)
+}
+
+/// Where a forward listens: an empty host for a port alone (the default address, filled in
+/// when the rule is normalized); an empty host written before the port (`:8080`) means every
+/// address, `*` as the rule keeps it. `None` for a Unix socket.
+fn listen(listen: &ForwardListen) -> Option<(String, u16)> {
+    match listen {
+        ForwardListen::Port(port) => Some((String::new(), *port)),
+        ForwardListen::Host { host, port } if host.is_empty() => Some((ALL_ADDRESSES.to_owned(), *port)),
+        ForwardListen::Host { host, port } => Some((host.clone(), *port)),
+        ForwardListen::UnixSocket(_) => None,
     }
 }
 
-/// `host:port` or `[v6]:port` (also `host/port`, an OpenSSH alternative). A single colon
-/// separates a port: an IPv6 address without brackets, which has several, has no port.
+/// Where a forward connects to; `None` for a Unix socket.
+fn destination(destination: &ForwardDestination) -> Option<(String, u16)> {
+    match destination {
+        ForwardDestination::Host { host, port } => Some((host.clone(), *port)),
+        ForwardDestination::UnixSocket(_) => None,
+    }
+}
+
+/// `host:port` or `[v6]:port` (also `host/port`, for `ProxyJump` entries written that way). A
+/// single colon separates a port: an IPv6 address without brackets, which has several, has
+/// no port.
 fn parse_host_port(text: &str) -> Option<(String, u16)> {
     let (host, port) = match text.strip_prefix('[') {
         Some(rest) => {
@@ -579,9 +629,10 @@ fn jump_chain(config: &SshConfig, jumps: &[String], known: &HashSet<String>, exi
 }
 
 /// The jump host of `ssh [-q] [-l user] [-p port] -W %h:%p host`, written as a ProxyJump
-/// entry (`[user@]host[:port]`); `None` for other commands.
+/// entry (`[user@]host[:port]`); `None` for other commands. Words may be quoted for the shell
+/// (`-W "%h:%p"`), as the command is kept as written.
 fn stdio_forward_host(command: &str) -> Option<String> {
-    let mut words = command.split_whitespace();
+    let mut words = command.split_whitespace().map(unquote);
     let program = words.next()?;
     if program != "ssh" && !program.ends_with("/ssh") {
         return None;
@@ -612,6 +663,32 @@ fn stdio_forward_host(command: &str) -> Option<String> {
         Some(user) => format!("{user}@{address}"),
         None => address,
     })
+}
+
+/// A shell command without its comment: from the first word that starts with `#` outside
+/// quotes, as `sh` reads it. ssh2-config keeps the rest of a `ProxyCommand` line as written,
+/// comment included, and on Windows the command is run without a shell.
+fn without_comment(command: &str) -> &str {
+    let (mut quote, mut escaped, mut word_start) = (None, false, true);
+    for (i, c) in command.char_indices() {
+        let literal = std::mem::take(&mut escaped);
+        if !literal {
+            match (quote, c) {
+                (None, '#') if word_start => return command[..i].trim(),
+                (None | Some('"'), '\\') => escaped = true,
+                (None, '"' | '\'') => quote = Some(c),
+                (Some(open), c) if c == open => quote = None,
+                _ => {}
+            }
+        }
+        word_start = !literal && quote.is_none() && c.is_whitespace();
+    }
+    command.trim()
+}
+
+/// A word of a shell command without the quotes around it.
+fn unquote(word: &str) -> &str {
+    ['"', '\''].iter().find_map(|quote| word.strip_prefix(*quote)?.strip_suffix(*quote)).unwrap_or(word)
 }
 
 /// `%h` (the alias) and `%%` in `HostName`.
