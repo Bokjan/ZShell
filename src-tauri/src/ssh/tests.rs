@@ -49,7 +49,7 @@ async fn a_stalled_connection_ends() {
 /// however long it waits, though it sends keepalives.
 #[tokio::test]
 async fn a_connection_waiting_to_sign_in_stays_open() {
-    let config = russh::server::Config { keys: vec![russh::keys::PrivateKey::from_openssh(TEST_KEY).unwrap()], ..Default::default() };
+    let config = testing::server_config();
     let (client_side, server_side) = tokio::io::duplex(1 << 16);
     tokio::spawn(async move {
         if let Ok(session) = russh::server::run_stream(Arc::new(config), server_side, testing::Anyone).await {
@@ -70,6 +70,7 @@ async fn a_connection_waiting_to_sign_in_stays_open() {
 /// reports what it is sent: window changes and typed data.
 struct Server {
     flood: bool,
+    channel: Option<Channel<russh::server::Msg>>,
     sizes: mpsc::UnboundedSender<(u32, u32)>,
     typed: mpsc::UnboundedSender<Vec<u8>>,
 }
@@ -83,18 +84,20 @@ impl russh::server::Handler for Server {
 
     async fn channel_open_session(
         &mut self,
-        _channel: Channel<russh::server::Msg>,
+        channel: Channel<russh::server::Msg>,
         reply: russh::server::ChannelOpenHandle,
         _session: &mut russh::server::Session,
     ) -> Result<(), Self::Error> {
+        self.channel = Some(channel);
         reply.accept().await;
         Ok(())
     }
 
-    async fn shell_request(&mut self, channel: russh::ChannelId, session: &mut russh::server::Session) -> Result<(), Self::Error> {
-        if self.flood {
-            let handle = session.handle();
-            tokio::spawn(async move { while handle.data(channel, vec![b'y'; 1 << 14]).await.is_ok() {} });
+    async fn shell_request(&mut self, _channel: russh::ChannelId, _session: &mut russh::server::Session) -> Result<(), Self::Error> {
+        // Not kept otherwise: what is typed comes to `data`, and a channel kept unread would
+        // give no window back.
+        if let Some(channel) = self.channel.take().filter(|_| self.flood) {
+            testing::flood(channel);
         }
         Ok(())
     }
@@ -155,14 +158,31 @@ impl Shell {
     async fn start(flood: bool) -> Self {
         let (sizes_tx, sizes) = mpsc::unbounded_channel();
         let (typed_tx, typed) = mpsc::unbounded_channel();
-        let server = Server { flood, sizes: sizes_tx, typed: typed_tx };
-        let connection = testing::connect(server, "").await;
+        let server = Server { flood, channel: None, sizes: sizes_tx, typed: typed_tx };
+        Self::on(testing::connect(server, "").await, sizes, typed).await
+    }
+
+    /// A shell on `connection`, whose server reports to `sizes` and `typed`.
+    async fn on(connection: Arc<Connection>, sizes: mpsc::UnboundedReceiver<(u32, u32)>, typed: mpsc::UnboundedReceiver<Vec<u8>>) -> Self {
         let channel = connection.handle().channel_open_session().await.unwrap();
         channel.request_shell(false).await.unwrap();
         let (mut io, input, output, _events) = TermIo::detached((80, 24));
         let flow = io.sink().flow();
         let bridge = tokio::spawn(async move { bridge(channel, &mut io, connection.disconnect_reason(), connection.liveness()).await });
         Self { input, output, flow, sizes, typed, bridge }
+    }
+
+    /// Waits until the terminal is so far behind that its output is paused, and then until the
+    /// server has filled the channel's window.
+    async fn paused(&self) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !self.flow.is_paused() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("output never paused");
+        tokio::time::sleep(Duration::from_millis(500)).await;
     }
 
     /// Acknowledges the output shown so far; returns how much there was.
@@ -200,22 +220,12 @@ impl Shell {
     }
 }
 
-/// Resizing the window while output is paused: the window changes wait for russh's
-/// connection task, which waits for the paused channel to be read. Once the terminal
-/// catches up, output goes on and the server gets the latest size.
+/// Resizing the window while output is paused: output goes on once the terminal catches up, and
+/// the server gets the latest size.
 #[tokio::test]
 async fn window_changes_while_output_is_paused() {
     let mut shell = Shell::start(true).await;
-    // Nothing is acknowledged, so the bridge stops reading; then the connection task fills
-    // the channel's queue and waits.
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while !shell.flow.is_paused() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("output never paused");
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    shell.paused().await;
     // More window changes than russh queues for the connection task, and a keystroke.
     for cols in 100..150 {
         shell.input.send(SessionInput::Resize { cols, rows: 30 }).unwrap();
@@ -226,20 +236,12 @@ async fn window_changes_while_output_is_paused() {
     shell.bridge.abort();
 }
 
-/// Typing while output is paused gets no echo, and russh reads nothing meanwhile, but the
-/// hold-up is on this side: the connection is not taken for a dead one.
+/// Typing while output is paused gets no echo, but the hold-up is on this side: the connection
+/// is not taken for a dead one.
 #[tokio::test]
 async fn typing_while_output_is_paused_keeps_the_connection() {
     let mut shell = Shell::start(true).await;
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while !shell.flow.is_paused() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("output never paused");
-    // Until the connection task has filled the channel's queue, and reads no more.
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    shell.paused().await;
     shell.input.send(SessionInput::Data(b"q".to_vec())).unwrap();
     shell.input.send(SessionInput::Resize { cols: 100, rows: 30 }).unwrap();
     // Longer than a check after typing takes, in tests.
@@ -255,15 +257,7 @@ async fn typing_while_output_is_paused_keeps_the_connection() {
 #[tokio::test]
 async fn output_is_read_on_while_the_main_thread_waits_for_a_download() {
     let shell = Shell::start(true).await;
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while !shell.flow.is_paused() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("output never paused");
-    // Until the bridge has stopped reading.
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    shell.paused().await;
     let _ = shell.output.try_iter().count();
 
     let reading = KeepReading::hold();
@@ -283,28 +277,50 @@ async fn output_is_read_on_while_the_main_thread_waits_for_a_download() {
     shell.bridge.abort();
 }
 
-/// Waiting for the server counts only while russh waits for it: not while its connection task
-/// is held up on this side, by a shell's output that nobody reads (an SFTP channel opening
-/// then would otherwise time out, its answer unread).
-#[tokio::test]
-async fn waiting_for_the_server_leaves_out_holdups_on_this_side() {
-    const WAIT: Duration = Duration::from_millis(300);
-    let (sizes, _) = mpsc::unbounded_channel();
-    let (typed, _) = mpsc::unbounded_channel();
-    let connection = testing::connect(Server { flood: true, sizes, typed }, "").await;
-    tokio::time::timeout(Duration::from_secs(5), connection.waited_for_server(WAIT)).await.expect("waiting never counted");
+/// A terminal behind on its output holds up only itself: files are copied and connections
+/// forwarded meanwhile, more than a channel's window each way. Before russh 0.67, a channel not
+/// read stopped the whole connection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_paused_terminal_holds_up_only_itself() {
+    use crate::session::Viewers;
+    use crate::sftp::channels::Channels;
+    use crate::sftp::testing::{Counts, SftpServer};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    let channel = connection.handle().channel_open_session().await.unwrap();
-    channel.request_shell(false).await.unwrap();
-    // Never read: the connection task fills the channel's queue and waits.
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    let held_up = tokio::time::timeout(WAIT * 4, connection.waited_for_server(WAIT)).await;
-    assert!(held_up.is_err(), "counted while held up on this side");
-    drop(channel);
+    let root = std::env::temp_dir().join(format!("zshell-paused-terminal-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let connection = testing::connect(SftpServer::new(&root, &Counts::default()), "").await;
+    let shell = Shell::on(connection.clone(), mpsc::unbounded_channel().1, mpsc::unbounded_channel().1).await;
+    shell.paused().await;
+
+    let sent: Vec<u8> = (0..5u32 << 20).map(|i| (i % 251) as u8).collect();
+    let copied = tokio::time::timeout(Duration::from_secs(20), async {
+        let sftp = Channels::new(connection.info(), Viewers::default()).browse(&connection).await.unwrap();
+        sftp.write("/file", &sent).await.unwrap();
+        sftp.read("/file").await.unwrap()
+    })
+    .await;
+    let forwarded = tokio::time::timeout(Duration::from_secs(20), async {
+        let channel = connection.handle().channel_open_direct_tcpip("target", 80, "127.0.0.1", 50000).await.unwrap();
+        let mut stream = channel.into_stream();
+        let mut echo = vec![0; sent.len()];
+        // In turns: russh reads nothing while it writes, and both ends are russh ones.
+        for (sent, echo) in sent.chunks(16 << 10).zip(echo.chunks_mut(16 << 10)) {
+            stream.write_all(sent).await.unwrap();
+            stream.read_exact(echo).await.unwrap();
+        }
+        echo
+    })
+    .await;
+    std::fs::remove_dir_all(&root).unwrap();
+    assert!(copied.expect("SFTP is held up") == sent);
+    assert!(forwarded.expect("the forward is held up") == sent);
+    assert!(shell.flow.is_paused());
+    shell.bridge.abort();
 }
 
-/// A server that adjusts a channel's window once at most, then never again (russh adjusts on
-/// its own when data comes in, with the target the handler returns after the first time):
+/// A server that adjusts a channel's window once at most, then never again (russh adjusts it as
+/// the channel is read, with the target the handler returns after the first time):
 /// as one whose own connection to a forwarding target is stuck. It reads every `direct-tcpip`
 /// channel and sends back what comes through the later ones; the first, it closes once
 /// nothing has come for a while if `close_first`.
@@ -453,24 +469,55 @@ async fn a_shell_ended_by_a_signal_is_reported_as_such() {
     assert!(matches!(outcome, Outcome::Exited(Some(3))));
 }
 
-/// Output messages waiting are passed on together, up to `GATHER` bytes, and another kind
-/// of message among them waits for its turn.
-#[test]
-fn gathers_the_output_waiting() {
-    let data = |text: &str| Some(Some(ChannelMsg::Data { data: text.as_bytes().to_vec().into() }));
-    let mut waiting = std::collections::VecDeque::from([data("b"), data("c"), Some(Some(ChannelMsg::Eof)), data("d")]);
-    let (output, after) = gather(|| waiting.pop_front().unwrap_or(None), b"a".to_vec());
-    assert_eq!(output, b"abc");
-    assert!(matches!(after, Some(Some(ChannelMsg::Eof))));
-    let (output, after) = gather(|| waiting.pop_front().unwrap_or(None), Vec::new());
-    assert_eq!(output, b"d");
-    assert!(after.is_none());
+/// Window adjustments between the data of channels nobody reads, as a server sends them that
+/// answers all along what is sent to it, hold up nothing else (see `client_config`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn window_adjustments_on_unread_channels_hold_up_nothing_else() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    let packet = vec![b'x'; 4096];
-    let mut packets = std::iter::repeat_with(|| Some(Some(ChannelMsg::Data { data: packet.clone().into() })));
-    let (output, after) = gather(|| packets.next().unwrap(), Vec::new());
-    assert_eq!(output.len(), GATHER);
-    assert!(after.is_none());
+    // One adjustment for every few bytes it reads.
+    let mut config = testing::server_config();
+    config.window_size = 1024;
+    let queries = mpsc::channel(1).0;
+    let handler = ClientHandler::new(0, "localhost".into(), 22, false, queries, RemoteRoutes::default(), watch::channel(None).0);
+    let handle = signed_in(config, testing::Echoing, handler.with_any_host_key()).await;
+    let open = |port| handle.channel_open_direct_tcpip("target", port, "127.0.0.1", 50000);
+    // Several: only data coming after an adjustment that took the last place has to wait.
+    let unread = futures_util::future::join_all((1..=4).map(open)).await.into_iter().collect::<Result<Vec<_>, _>>().unwrap();
+    let others = async {
+        // Too little for an adjustment, so that they come last on some of the channels.
+        for channel in unread.iter().step_by(2) {
+            channel.data_bytes(vec![b'x'; 40]).await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        for _ in 0..150 {
+            for channel in &unread {
+                channel.data_bytes(vec![b'x'; 200]).await.unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let mut stream = open(80).await.unwrap().into_stream();
+        stream.write_all(b"ping").await.unwrap();
+        let mut echo = [0; 4];
+        stream.read_exact(&mut echo).await.unwrap();
+        echo
+    };
+    let echo = tokio::time::timeout(Duration::from_secs(20), others).await;
+    assert_eq!(echo.expect("the connection waits for the unread channels"), *b"ping");
+}
+
+/// Output that waited while the terminal was behind comes in pieces: russh hands over all of it
+/// at once.
+#[tokio::test]
+async fn output_that_waited_comes_in_pieces() {
+    let shell = Shell::start(true).await;
+    for _ in 0..3 {
+        shell.paused().await;
+        let pieces: Vec<usize> = shell.output.try_iter().map(|bytes| bytes.len()).collect();
+        assert!(pieces.iter().all(|len| *len <= PIECE), "{pieces:?}");
+        shell.flow.ack(pieces.iter().sum());
+    }
+    shell.bridge.abort();
 }
 
 /// Output in many small packets reaches the terminal whole and in order, and before the
@@ -507,6 +554,90 @@ async fn typing_reaches_the_shell_in_order() {
     shell.bridge.abort();
 }
 
+/// Signs in with `handler` to `server`, run with `config` in this process.
+async fn signed_in<S, C>(config: russh::server::Config, server: S, handler: C) -> client::Handle<C>
+where
+    S: russh::server::Handler + Send + 'static,
+    C: client::Handler<Error = russh::Error> + 'static,
+{
+    let (client_side, server_side) = tokio::io::duplex(1 << 16);
+    tokio::spawn(async move {
+        if let Ok(session) = russh::server::run_stream(Arc::new(config), server_side, server).await {
+            let _ = session.await;
+        }
+    });
+    let mut handle = client::connect_stream(Arc::new(client_config(None)), client_side, handler).await.unwrap();
+    assert!(handle.authenticate_none("alice").await.unwrap().success());
+    handle
+}
+
+/// ZShell's handler, counting the key exchanges after the first, in which the server seems to
+/// have presented `before` until then, if given (russh's server can't change its key).
+struct Rekeyed {
+    handler: ClientHandler,
+    before: Option<russh::keys::PublicKeyOrCertificate>,
+    exchanges: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl client::Handler for Rekeyed {
+    type Error = russh::Error;
+
+    async fn check_server_key(&mut self, server_key: &russh::keys::PublicKeyOrCertificate) -> Result<bool, Self::Error> {
+        self.handler.check_server_key(server_key).await
+    }
+
+    async fn check_server_key_rekey(&mut self, server_key: client::RekeyServerKey<'_>) -> Result<bool, Self::Error> {
+        self.exchanges.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut server_key = server_key;
+        if let Some(before) = &self.before {
+            server_key.previous = before;
+        }
+        self.handler.check_server_key_rekey(server_key).await
+    }
+
+    async fn disconnected(&mut self, reason: client::DisconnectReason<Self::Error>) -> Result<(), Self::Error> {
+        self.handler.disconnected(reason).await
+    }
+}
+
+/// Exchanges keys anew on a connection to a server that presented `before` until then, if given.
+/// Returns whether the connection still answers, and why it ended.
+async fn exchange_keys_anew(before: Option<russh::keys::PublicKeyOrCertificate>) -> (bool, Option<EndReason>) {
+    let (disconnect, mut ended) = watch::channel(None);
+    let handler = ClientHandler::new(0, "localhost".into(), 22, false, mpsc::channel(1).0, RemoteRoutes::default(), disconnect);
+    let exchanges = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let handler = Rekeyed { handler: handler.with_any_host_key(), before, exchanges: exchanges.clone() };
+    let handle = signed_in(testing::server_config(), testing::Anyone, handler).await;
+    handle.rekey_soon().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while exchanges.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("no keys exchanged");
+    let answers = tokio::time::timeout(Duration::from_secs(5), handle.send_ping()).await.is_ok_and(|sent| sent.is_ok());
+    if !answers {
+        let _ = tokio::time::timeout(Duration::from_secs(5), ended.wait_for(Option::is_some)).await;
+    }
+    let reason = ended.borrow().clone();
+    (answers, reason)
+}
+
+/// Keys exchanged anew, as every GiB or hour, leave the connection alone while the server
+/// presents the same host key, and end it when it presents another.
+#[tokio::test]
+async fn a_host_key_changed_during_the_session_ends_it() {
+    let (answers, reason) = exchange_keys_anew(None).await;
+    assert!(answers, "{reason:?}");
+
+    let other = russh::keys::PrivateKey::from(russh::keys::ssh_key::private::Ed25519Keypair::from_seed(&[7; 32]));
+    let (answers, reason) = exchange_keys_anew(Some(other.public_key().clone().into())).await;
+    assert!(!answers);
+    let detail = reason.expect("no reason given").detail;
+    assert!(detail.contains("host key changed during the session"), "{detail}");
+}
+
 /// Since russh 0.66 the optional algorithms are behind features (see `Cargo.toml`), and one
 /// left out drops out of the offer without any build error: servers that allow only AES, the
 /// NIST curves or finite-field Diffie-Hellman could no longer be reached.
@@ -516,18 +647,21 @@ fn preferred_algorithms() {
         let offered: Vec<&str> = offered.iter().map(AsRef::as_ref).collect();
         wanted.iter().filter(|name| !offered.contains(name)).map(|name| name.to_string()).collect()
     }
-    let preferred = russh::Preferred::default();
+    let preferred = preferred();
     let kex = [
         "mlkem768x25519-sha256",
         "curve25519-sha256",
         "curve25519-sha256@libssh.org",
         "diffie-hellman-group-exchange-sha256",
-        "diffie-hellman-group18-sha512",
         "diffie-hellman-group16-sha512",
+        "diffie-hellman-group18-sha512",
         "diffie-hellman-group14-sha256",
         "kex-strict-c-v00@openssh.com",
     ];
     assert_eq!(missing(&preferred.kex, &kex), Vec::<String>::new());
+    // Only the finite-field groups OpenSSH's client offers, in its order.
+    let groups: Vec<&str> = preferred.kex.iter().map(AsRef::as_ref).filter(|name| name.starts_with("diffie-hellman-")).collect();
+    assert_eq!(groups, kex[3..7]);
     let ciphers = ["chacha20-poly1305@openssh.com", "aes256-gcm@openssh.com", "aes256-ctr", "aes192-ctr", "aes128-ctr"];
     assert_eq!(missing(&preferred.cipher, &ciphers), Vec::<String>::new());
     let macs = ["hmac-sha2-512-etm@openssh.com", "hmac-sha2-256-etm@openssh.com", "hmac-sha2-512", "hmac-sha2-256"];

@@ -2,7 +2,7 @@
 //! [`super::host_key`]), channels the server opens for remote port forwards and agent
 //! forwarding, and why the connection ended.
 
-use russh::client::{self, ChannelOpenHandle, DisconnectReason, Msg, Session};
+use russh::client::{self, ChannelOpenHandle, DisconnectReason, Msg, RekeyServerKey, Session};
 use russh::keys::{PublicKey, PublicKeyOrCertificate};
 use russh::{Channel, ChannelOpenFailure};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -97,6 +97,17 @@ impl ClientHandler {
     }
 }
 
+/// How the host key (or certificate) `presented` differs from the `previous` one, if it does.
+fn host_key_change(previous: &PublicKeyOrCertificate, presented: &PublicKeyOrCertificate) -> Option<String> {
+    let name = |identity: &PublicKeyOrCertificate| {
+        let key = identity.public_key();
+        let kind = if matches!(identity, PublicKeyOrCertificate::Certificate(_)) { "certificate for " } else { "" };
+        format!("{kind}{} {}", key.algorithm(), key.fingerprint(russh::keys::HashAlg::Sha256))
+    };
+    (presented != previous)
+        .then(|| format!("the server's host key changed during the session: {}, before {}", name(presented), name(previous)))
+}
+
 /// Why a certificate from `host` is set aside, as a warning.
 fn invalid_certificate(why: &Invalid, host: &str) -> String {
     match why {
@@ -114,9 +125,7 @@ fn invalid_certificate(why: &Invalid, host: &str) -> String {
 impl client::Handler for ClientHandler {
     type Error = russh::Error;
 
-    /// Called for the initial key exchange only: russh 0.64 doesn't ask again when keys are
-    /// exchanged anew later in the session, so a different key then goes unnoticed (see
-    /// docs/TODO.md).
+    /// Called for the first key exchange; see `check_server_key_rekey` for the later ones.
     async fn check_server_key(&mut self, server_key: &PublicKeyOrCertificate) -> Result<bool, Self::Error> {
         #[cfg(test)]
         if self.any_host_key {
@@ -182,6 +191,16 @@ impl client::Handler for ClientHandler {
         Ok(self.ask(key, status).await)
     }
 
+    /// Each time keys are exchanged anew, the server must present what was accepted at first (the
+    /// certificate, if it was one). OpenSSH looks another key up in known_hosts again; here the
+    /// connection ends, as the user can't well be asked in the middle of a session, and connecting
+    /// again checks the new key like any other. russh's default does the same but gives no reason.
+    async fn check_server_key_rekey(&mut self, server_key: RekeyServerKey<'_>) -> Result<bool, Self::Error> {
+        let Some(change) = host_key_change(server_key.previous, server_key.presented) else { return Ok(true) };
+        log::warn!(conn = self.conn; "{change}");
+        Err(std::io::Error::other(change).into())
+    }
+
     /// Hands the channel to its rule without waiting: this runs on russh's connection task,
     /// and the rule first connects to its target before accepting.
     async fn server_channel_open_forwarded_tcpip(
@@ -200,8 +219,8 @@ impl client::Handler for ClientHandler {
     }
 
     /// Connects each agent channel to the local agent (a connection of its own), off russh's
-    /// connection task. Refused when we didn't ask for forwarding (russh would accept it) or
-    /// there is no local agent.
+    /// connection task. Refused when we didn't ask for forwarding or there is no
+    /// local agent.
     async fn server_channel_open_agent_forward(
         &mut self,
         channel: Channel<Msg>,
@@ -231,8 +250,8 @@ impl client::Handler for ClientHandler {
         Ok(())
     }
 
-    // Channels ZShell never asks the server for, which russh accepts by default (and then
-    // leaves open, connected to nothing): refused, as OpenSSH does.
+    // Channels ZShell never asks the server for: refused, as OpenSSH does. russh's default since
+    // 0.67 refuses them too, where it accepted them before and left them open.
 
     async fn server_channel_open_session(&mut self, _: Channel<Msg>, reply: ChannelOpenHandle, _: &mut Session) -> Result<(), Self::Error> {
         reply.reject(ChannelOpenFailure::AdministrativelyProhibited).await;

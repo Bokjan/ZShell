@@ -77,12 +77,25 @@ impl russh::server::Handler for Echoing {
         _session: &mut russh::server::Session,
     ) -> Result<(), Self::Error> {
         reply.accept().await;
-        tokio::spawn(async move {
-            let (mut reader, mut writer) = tokio::io::split(channel.into_stream());
-            let _ = tokio::io::copy(&mut reader, &mut writer).await;
-        });
+        echo(channel);
         Ok(())
     }
+}
+
+/// Sends back what comes through `channel`.
+pub fn echo(channel: russh::Channel<russh::server::Msg>) {
+    tokio::spawn(async move {
+        let (mut reader, mut writer) = tokio::io::split(channel.into_stream());
+        let _ = tokio::io::copy(&mut reader, &mut writer).await;
+    });
+}
+
+/// Prints through `channel` without end, as fast as the client gives it window. (Data sent
+/// through the server's handle doesn't wait for window: what a channel has no window for then
+/// holds up all the server sends.)
+pub fn flood(channel: russh::Channel<russh::server::Msg>) {
+    let (_, writer) = channel.split();
+    tokio::spawn(async move { while writer.data_bytes(vec![b'y'; 1 << 14]).await.is_ok() {} });
 }
 
 /// A server that lets anyone in and is slow to start SFTP, as one that is up but stuck: it
@@ -135,6 +148,13 @@ impl russh::server::Handler for Unanswering {
     }
 }
 
+/// The settings of a server with [`TEST_KEY`] as its host key.
+pub fn server_config() -> russh::server::Config {
+    let mut config = russh::server::Config::default();
+    config.keys = vec![russh::keys::PrivateKey::from_openssh(TEST_KEY).unwrap()];
+    config
+}
+
 /// A connection of saved session `profile_id` (a quick connection if empty) to `server`,
 /// which runs on a stream in this process and lets anyone in without authenticating.
 pub async fn connect<H: russh::server::Handler + Send + 'static>(server: H, profile_id: &str) -> Arc<Connection> {
@@ -153,11 +173,8 @@ async fn connect_with<H: russh::server::Handler + Send + 'static>(
     profile_id: &str,
     keepalive: Option<Duration>,
 ) -> (Arc<Connection>, Stall) {
-    let config = russh::server::Config {
-        methods: russh::MethodSet::from(&[russh::MethodKind::None][..]),
-        keys: vec![russh::keys::PrivateKey::from_openssh(TEST_KEY).unwrap()],
-        ..Default::default()
-    };
+    let mut config = server_config();
+    config.methods = russh::MethodSet::from(&[russh::MethodKind::None][..]);
     let (client_side, server_side) = tokio::io::duplex(1 << 16);
     tokio::spawn(async move {
         if let Ok(session) = russh::server::run_stream(Arc::new(config), server_side, server).await {

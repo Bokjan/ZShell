@@ -20,7 +20,8 @@ use russh_sftp::protocol::{Attrs, Data, File, FileAttributes, Handle, Name, Open
 
 use crate::ssh::testing::Stall;
 
-/// An SSH server that lets anyone in and runs the SFTP subsystem on [`Fs`].
+/// An SSH server that lets anyone in and runs the SFTP subsystem on [`Fs`]. Beside it, its
+/// shells print without end and its `direct-tcpip` channels send back what comes through them.
 pub struct SftpServer {
     root: PathBuf,
     counts: Counts,
@@ -128,6 +129,28 @@ impl russh::server::Handler for SftpServer {
             }
             _ => session.channel_failure(channel)?,
         }
+        Ok(())
+    }
+
+    async fn shell_request(&mut self, channel: ChannelId, _session: &mut Session) -> Result<(), Self::Error> {
+        if let Some(opened) = self.channels.remove(&channel) {
+            crate::ssh::testing::flood(opened);
+        }
+        Ok(())
+    }
+
+    async fn channel_open_direct_tcpip(
+        &mut self,
+        channel: Channel<Msg>,
+        _host: &str,
+        _port: u32,
+        _originator: &str,
+        _originator_port: u32,
+        reply: ChannelOpenHandle,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        reply.accept().await;
+        crate::ssh::testing::echo(channel);
         Ok(())
     }
 }

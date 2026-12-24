@@ -30,7 +30,7 @@ unicode-width = "0.2.2"
 # The default features but `aws-lc-rs` (ring is the crypto backend). Since 0.66 every optional
 # algorithm is behind a feature, and a missing one is silently left out of what is negotiated
 # (`ssh::tests::preferred_algorithms` checks the list).
-russh = { version = "0.66.1", default-features = false, features = [
+russh = { version = "0.67.1", default-features = false, features = [
     "ring",
     "flate2",
     "cipher-aes-cbc",

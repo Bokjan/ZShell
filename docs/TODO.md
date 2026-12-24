@@ -8,7 +8,6 @@
 
 | 分类 | 事项 | 等什么 / 下一步 |
 |---|---|---|
-| 等待上游 | SSH：重交换时不比对主机密钥 | russh 在重交换时交出主机密钥（russh#812，别人提的 PR russh#815 等评审） |
 | 等待上游 | SSH：一个通道没读，整条连接的接收都停下（已绕过） | 维护者拒绝过同样做法的 PR（russh#730）；考虑用 `[patch]` 维护分支 |
 | 等待上游 | SSH：对端关闭通道后，等窗口的写入一直挂着（已绕过） | 我们的 russh#826 合入并发版 |
 | 等待上游 | Windows：依赖树里有两份 windows-rs（0.62 和 0.101，已绕过） | webview2-com 升到 windows 0.101，wry、tao、tauri 跟上并发版 |
@@ -56,15 +55,6 @@
 - **上游**：之前没有人报过。同在关闭路径上的 [Eugeny/russh#789](https://github.com/Eugeny/russh/issues/789)（窗口重复计数，#790 已修）和 [Eugeny/russh#806](https://github.com/Eugeny/russh/issues/806)（对端关闭仍有待发数据的通道后，整个会话发不出东西；开着，没有 PR）是别的问题。我们提了 [Eugeny/russh#826](https://github.com/Eugeny/russh/pull/826)（2026-11-17，fork `Bokjan/russh` 的 `fix/wake-writers-on-channel-close` 分支）：`WindowSizeRef` 加一个关闭标记，对端的 `CHANNEL_CLOSE` 到达时和会话被丢弃时标上并唤醒等待的写入，之后的写入一律失败（`AsyncWrite` 返回 `BrokenPipe`，`data_bytes()` 返回 `Error::SendError`）。russh 自己的 `tests/test_window_adjust.rs` 原本也要 `abort()` 上传任务，PR 把它改成等任务自己结束。维护者拒绝过范围更大的按通道流控 PR（#730），所以这个 PR 只修 bug，写明不涉及流控。2026-11-26 核对：维护者发了 0.65.3、0.65.4 两个安全修复版，#826 还没有人评审，与 main 没有冲突。2026-12-08 再核对：维护者又发了 0.66.0（两个安全修复和几处破坏性改动）和 0.66.1，#826 仍没有人评审，与 main 仍没有冲突。
 - **处理**：包含 #826 的版本发布后升级 russh，把 `ssh/tests.rs` 里的 `writer.abort()` 改成断言写入返回错误，删掉 `bridge` 注释里「russh 不唤醒」那句。`bridge` 本身不用改回 `copy_bidirectional`：服务器关闭通道就结束连接，本来就该这样。评审要求修改时，在本地 clone 的同一分支上改，推到 fork。
 - **登记**：2026-11-17。
-
-### SSH：重交换时不比对主机密钥
-
-- **现象**：会话中途的密钥重交换不检查服务器的主机密钥。已经握有会话密钥的一方（实际上就是服务器本身）可以在重交换时换一把主机密钥而不被发现；网络上的中间人做不到。
-- **原因**：russh 0.66.1（0.65.4 起这部分没有变）只在初次密钥交换（`encrypted.is_some()` 的 else 分支，`client/mod.rs` 约 2085–2105 行）调用 `Handler::check_server_key`，重交换那一支（约 2063 行起）不调用。0.65.1 修复的 GHSA-9264-jvgf-6w2f 只是把初次交换里的 `kex_done` 挪到主机密钥验证之后，0.65.3 修复的 GHSA-66vf-xq4p-pg7q 只要求主机密钥和签名的算法与协商的一致，重交换照旧不把主机密钥交给应用。`kex_done` 回调只拿到算法名，拿不到主机密钥，ZShell 这边也补不上。
-- **上游**：[Eugeny/russh#812](https://github.com/Eugeny/russh/issues/812)（2026-11-03，别人提的，2026-11-17 时没有回复）请求在每次重交换时把主机密钥或主机证书交给应用决定，问维护者倾向新加一个回调还是扩展 `check_server_key`。我们 2026-11-17 在下面附了 OpenSSH 的做法，并表示倾向新加一个带默认实现的回调（再调一次 `check_server_key` 会让会询问用户的 handler 在会话中途又问一次）。2026-11-26 仍没有维护者回复，也没有修复。提 #812 的人随后开了 [Eugeny/russh#815](https://github.com/Eugeny/russh/pull/815)（2026-11-03，2026-12-07 合了最新的 main，在 #812 下回复了我们）：新加带默认实现的 `Handler::check_server_key_rekey`，参数 `RekeyServerKey` 带本次出示的密钥或证书（`presented`）和上次接受的（`previous`）；客户端和服务器发起的重交换都调用，在交换签名验证之后、`kex_done` 和切换到新密钥之前；返回 `Ok(false)` 以 `Error::UnknownKey` 断开。默认实现全部接受，与现在的行为相同。2026-12-08 核对：还没有维护者评审，与 main 没有冲突。
-- **处理**：russh 在重交换时把主机密钥交给 handler 之后（按 #815 的形状，就是实现 `check_server_key_rekey`），在 `ssh/handler.rs` 里要求和初次接受的是同一把（#815 下 `presented` 等于 `previous`；证书比对证书本身），不同就断开，不再询问用户。之前那段比对代码因为永远走不到，已经删掉（v2.11.1）。
-- **补充给 #812 的**：重交换时 `KexProgress::Done` 带着 `server_host_key` 和 `server_host_certificate`，只是没有交给 handler。OpenSSH 每次密钥交换都验证主机密钥（`sshconnect2.c` 的 `verify_host_key_callback`）：和上次验证过的那把相同就直接通过（`sshconnect.c` 的 `previous_host_key`），不同就照初次那样重新查 known_hosts，并不要求和初次的一致。ZShell 打算更严一些，是因为会话中途不便在终端里询问。
-- **登记**：2026-10-12（代码审查 L10）。
 
 ### Windows：依赖树里有两份 windows-rs（0.62 和 0.101，已绕过）
 

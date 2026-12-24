@@ -16,11 +16,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
-use futures_util::FutureExt;
 use russh::client::{self, Msg};
-use russh::{Channel, ChannelMsg, ChannelStream, ChannelWriteHalf, Disconnect, Sig};
+use russh::{kex, Channel, ChannelMsg, ChannelStream, ChannelWriteHalf, Disconnect};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, watch};
+use tokio_util::bytes::Bytes;
 
 use crate::debug_log;
 use crate::error::Error;
@@ -280,26 +280,23 @@ impl Drop for KeepReading {
 
 /// Copies between the shell channel and the terminal until either side ends.
 ///
-/// Output is not read while the terminal is too far behind ([`crate::session::Flow`]): the
-/// channel's window then stays closed and the remote program waits. That stops the whole
-/// connection (russh's connection task waits for the channel to be read), including SFTP and
-/// forwards on it and the shells of duplicated tabs, for as long as the slowest of its
-/// terminals is behind: a bounded wait, where reading on would grow memory without bound.
-/// Except while the main thread waits for a download ([`KeepReading`]).
+/// Output is not read while the terminal is too far behind ([`crate::session::Flow`]): russh
+/// gives the server the channel's window back only as the channel is read, so the remote program
+/// waits once it has filled it. Nothing else on the connection does: SFTP, forwards and the
+/// shells of duplicated tabs have windows of their own.
+/// Output is read on while the main thread waits for a download ([`KeepReading`]).
 ///
-/// Output keeps being read while a write waits for the server's window: russh delivers output
-/// into a bounded queue from its connection task, so a full queue would stall that task, and
-/// with it the window adjustments the write is waiting for (a large paste or a ZMODEM upload
-/// while the remote program prints).
+/// Output keeps being read while a write waits for the server's window (a large paste or a
+/// ZMODEM upload while the remote program prints): a program waiting for its output to be read
+/// takes no input, and the window would never come.
 ///
 /// So nothing sent to russh is awaited in a `select!` branch, window changes included: every
-/// message goes through russh's bounded queue to the connection task, which may itself be
-/// waiting for this channel to be read (output paused while the terminal is behind), and the
-/// branch would keep the reader and the flow control from being polled for good. One message
-/// is in flight at a time ([`Sending`]); while it is, input is gathered to send next (past a
-/// limit, a ZMODEM upload's data waits in its own queue while keystrokes are still read, see
-/// [`TermIo::recv`]), and window changes are merged into the latest size (dragging the
-/// window edge sends many).
+/// message goes through russh's bounded queue to the connection task, which may be waiting for
+/// room to write, and the branch would keep the reader and the flow control from being polled
+/// meanwhile. One message is in flight at a time ([`Sending`]); while it is, input is gathered to
+/// send next (past a limit, a ZMODEM upload's data waits in its own queue while keystrokes are
+/// still read, see [`TermIo::recv`]), and window changes are merged into the latest size
+/// (dragging the window edge sends many).
 ///
 /// What is typed is answered, echoed or otherwise: `liveness` checks the connection when
 /// nothing comes back.
@@ -319,15 +316,13 @@ async fn bridge(
     let mut sending: Option<Sending> = None;
     let mut data: Vec<u8> = Vec::new();
     let mut resize = None;
-    // A message taken while gathering output (see `gather`), to handle next.
-    let mut next = None;
+    // Output read and not shown yet (see [`PIECE`]). Nothing more is read until it is.
+    let mut unshown = Bytes::new();
     loop {
-        if let Some(msg) = next.take() {
-            match received(msg, io, &mut close, &mut exit_status, &mut exit_signal) {
-                Some(Ok(())) => continue,
-                Some(Err(outcome)) => return outcome,
-                None => break,
-            }
+        let paused = flow.is_paused() && *keep_reading.borrow_and_update() == 0;
+        if !paused && !unshown.is_empty() {
+            io.output(unshown.split_to(unshown.len().min(PIECE)).to_vec());
+            continue;
         }
         if sending.is_none() {
             sending = match (std::mem::take(&mut data), resize.take()) {
@@ -339,26 +334,27 @@ async fn bridge(
                 (_, None) => None,
             };
         }
-        let paused = flow.is_paused() && *keep_reading.borrow_and_update() == 0;
         let sent = tokio::select! {
             () = flow.ready(), if paused => Ok(()),
             _ = keep_reading.changed(), if paused => Ok(()),
             msg = reader.wait(), if !paused => {
-                let msg = match msg {
-                    Some(ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. }) => {
-                        let (output, after) = gather(|| reader.wait().now_or_never(), data.to_vec());
-                        next = after;
-                        io.output(output);
-                        continue;
+                match msg {
+                    Some(ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. }) => unshown = data,
+                    Some(ChannelMsg::ExitStatus { exit_status: status }) => exit_status = Some(status),
+                    Some(ChannelMsg::ExitSignal { signal_name, .. }) => exit_signal = Some(signal_name),
+                    Some(ChannelMsg::Close) => {
+                        close.0 = None;
+                        return match exit_signal {
+                            Some(signal) => Outcome::Signaled(signal_label(&signal)),
+                            None => Outcome::Exited(exit_status),
+                        };
                     }
-                    msg => msg,
-                };
-                match received(msg, io, &mut close, &mut exit_status, &mut exit_signal) {
-                    Some(Ok(())) => Ok(()),
-                    Some(Err(outcome)) => return outcome,
+                    Some(_) => {}
+                    // The connection ended without closing the channel.
                     None => break,
                 }
-            },
+                Ok(())
+            }
             result = in_flight(&mut sending) => {
                 sending = None;
                 result
@@ -393,50 +389,10 @@ async fn bridge(
     })
 }
 
-/// Output messages from the channel are passed on together up to this many bytes.
-const GATHER: usize = 64 << 10;
-
-/// `output` and the output messages already waiting after it (`waiting`: the next one, if
-/// one is), up to [`GATHER`] bytes, with the next message if another kind was taken (to handle
-/// after the output, in order). Each message is a packet from the server, often a few KiB, and
-/// the terminal gets each of its own as a message to the web view, which takes the main thread.
-fn gather(mut waiting: impl FnMut() -> Option<Option<ChannelMsg>>, mut output: Vec<u8>) -> (Vec<u8>, Option<Option<ChannelMsg>>) {
-    while output.len() < GATHER {
-        match waiting() {
-            Some(Some(ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. })) => output.extend_from_slice(&data),
-            Some(msg) => return (output, Some(msg)),
-            None => break,
-        }
-    }
-    (output, None)
-}
-
-/// Handles a message from the shell channel other than output: `Some(Err)` when the session
-/// ended, `None` when the connection did.
-fn received(
-    msg: Option<ChannelMsg>,
-    io: &TermIo,
-    close: &mut CloseOnDrop,
-    exit_status: &mut Option<u32>,
-    exit_signal: &mut Option<Sig>,
-) -> Option<Result<(), Outcome>> {
-    match msg {
-        Some(ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. }) => io.output(data.to_vec()),
-        Some(ChannelMsg::ExitStatus { exit_status: status }) => *exit_status = Some(status),
-        Some(ChannelMsg::ExitSignal { signal_name, .. }) => *exit_signal = Some(signal_name),
-        Some(ChannelMsg::Close) => {
-            close.0 = None;
-            return Some(Err(match exit_signal {
-                Some(signal) => Outcome::Signaled(signal_label(signal)),
-                None => Outcome::Exited(*exit_status),
-            }));
-        }
-        // The connection ended without closing the channel.
-        None => return None,
-        Some(_) => {}
-    }
-    Some(Ok(()))
-}
+/// The most output passed on at once. russh joins the output waiting into one message (since
+/// 0.67), up to the channel's window: 2 MiB, which would hold up the page while xterm.js takes it
+/// in, and go as far past what [`crate::session::Flow`] lets through.
+const PIECE: usize = 64 << 10;
 
 /// Closes the shell channel when the bridge ends without the server closing it: the tab was
 /// closed (the task aborted) or the terminal went away. The split halves of a channel don't
@@ -618,13 +574,38 @@ const KEEPALIVE_MAX: u32 = 3;
 /// for stalled connections to end.
 const STALL_MIN: Duration = Duration::from_secs(if cfg!(test) { 0 } else { 120 });
 
+/// The algorithms offered: russh's own, and the Diffie-Hellman groups 16 and 18, in OpenSSH's
+/// order. russh leaves them out since 0.67 for what they cost a server; OpenSSH's client offers
+/// them, and a server may take little else.
+fn preferred() -> russh::Preferred {
+    let preferred = russh::Preferred::default();
+    let mut kex = preferred.kex.to_vec();
+    let at = kex.iter().position(|name| *name == kex::DH_G14_SHA256).unwrap_or(kex.len());
+    kex.splice(at..at, [kex::DH_G16_SHA512, kex::DH_G18_SHA512]);
+    russh::Preferred { kex: kex.into(), ..preferred }
+}
+
 /// russh's settings for a connection sending keepalives every `keepalive`, if at all.
 ///
 /// No `inactivity_timeout`: it runs from the handshake on, so a connection waiting for the user
 /// to answer a prompt or a Duo push would end once it is up, where OpenSSH waits as long as the
 /// server does (`LoginGraceTime`). The writes it would limit are limited by [`stall_limit`].
+///
+/// `max_channels` (1024) only refuses channels the server opens, those of remote forwards; what
+/// local and dynamic forwards open isn't limited.
+///
+/// `channel_buffer_size` is how many messages wait for a channel to be read before the whole
+/// connection does. Data is limited by the window instead, and joined, but not across other
+/// messages: a server adjusting the window of a channel (a paste, an upload through a forward)
+/// between the data it sends on it takes two places each time, and russh's 100 were soon gone on
+/// one not read meanwhile. They take no memory until used.
 fn client_config(keepalive: Option<Duration>) -> client::Config {
-    client::Config { keepalive_interval: keepalive, keepalive_max: KEEPALIVE_MAX as usize, ..Default::default() }
+    let mut config = client::Config::default();
+    config.keepalive_interval = keepalive;
+    config.keepalive_max = KEEPALIVE_MAX as usize;
+    config.channel_buffer_size = 4096;
+    config.preferred = preferred();
+    config
 }
 
 /// How long a write to a connection sending keepalives every `keepalive` may wait for room, the
@@ -655,23 +636,21 @@ where
 {
     let started = std::time::Instant::now();
     let remote = &hop.ssh.remote;
-    let preferred = russh::Preferred::default();
+    let mut config = client_config(remote.keepalive());
     // Reads the known_hosts files, in the blocking pool.
-    let (algorithms, host, port) = (preferred.key.to_vec(), remote.host.clone(), remote.port);
+    let (algorithms, host, port) = (config.preferred.key.to_vec(), remote.host.clone(), remote.port);
     let algorithms = tokio::task::spawn_blocking(move || known_hosts::host_key_algorithms(&algorithms, &host, port))
         .await
-        .unwrap_or_else(|_| known_hosts::HostKeyAlgorithms { keys: preferred.key.to_vec(), certificates: Vec::new() });
-    let config = Arc::new(client::Config {
-        preferred: russh::Preferred { key: algorithms.keys.into(), host_key_certificates: algorithms.certificates.into(), ..preferred },
-        ..client_config(remote.keepalive())
-    });
+        .unwrap_or_else(|_| known_hosts::HostKeyAlgorithms { keys: config.preferred.key.to_vec(), certificates: Vec::new() });
+    config.preferred.key = algorithms.keys.into();
+    config.preferred.host_key_certificates = algorithms.certificates.into();
     let (queries_tx, mut queries) = mpsc::channel(1);
     let HopOptions { forward_agent, routes, disconnect } = options;
     let handler = ClientHandler::new(conn, remote.host.clone(), remote.port, forward_agent, queries_tx, routes, disconnect);
 
     // Drive the handshake while answering host key questions from the handler.
     let (stream, abort) = abortable::abortable(stream, stall_limit(remote.keepalive()));
-    let handshake = client::connect_stream(config, stream, handler);
+    let handshake = client::connect_stream(Arc::new(config), stream, handler);
     tokio::pin!(handshake);
     let deadline = tokio::time::sleep(HANDSHAKE_TIMEOUT);
     tokio::pin!(deadline);

@@ -280,8 +280,8 @@ async fn a_client_done_sending_still_gets_the_answer() {
         let mut answer = Vec::new();
         from_bridge.read_to_end(&mut answer).await.map(|_| answer)
     });
-    // Not much more: the server in this process, a russh one, stops reading altogether while
-    // its echo waits for window (see "SSH：一个通道没读" in docs/TODO.md).
+    // Not much more: russh reads nothing while it writes, and with both ends a russh one, each
+    // would wait for the other to read once the stream between them is full.
     let request = vec![b'x'; 64 << 10];
     to_bridge.write_all(&request).await.unwrap();
     to_bridge.shutdown().await.unwrap();

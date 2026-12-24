@@ -123,15 +123,12 @@ async fn sign_in_with_files(
 ) -> (Result<()>, String) {
     let mut server = server;
     let key = PrivateKey::from_openssh(KEY).unwrap();
-    let defaults = server::Config::default();
-    let config = server::Config {
-        methods: MethodSet::from(offered),
-        keys: vec![key],
-        auth_rejection_time: Duration::ZERO,
-        auth_rejection_time_initial: Some(Duration::ZERO),
-        max_auth_attempts: server.max_attempts.unwrap_or(defaults.max_auth_attempts),
-        ..defaults
-    };
+    let mut config = server::Config::default();
+    config.methods = MethodSet::from(offered);
+    config.keys = vec![key];
+    config.auth_rejection_time = Duration::ZERO;
+    config.auth_rejection_time_initial = Some(Duration::ZERO);
+    config.max_auth_attempts = server.max_attempts.unwrap_or(config.max_auth_attempts);
     let (client_side, server_side) = tokio::io::duplex(1 << 16);
     let (server_side, hang_up) = abortable(server_side, None);
     match server.hangs_up {
