@@ -27,9 +27,7 @@ use crate::traffic::{ConnectionInfo, Counted, Meter, Reporter, Wake};
 /// end the connection, the channel closes and the waiting requests fail.
 const SFTP_REQUEST_TIMEOUT_SECS: u64 = 120;
 /// How long the server may take to open an SFTP session's channel and start the subsystem on
-/// it, counting only the time russh waits for it (see `ssh::Connection::waited_for_server`):
-/// not while a terminal on the connection is behind on its output, when the answer, sent or
-/// not, isn't read. Usually a moment, but the answers wait behind what the server already sends
+/// it. Usually a moment, but the answers wait behind what the server already sends
 /// on the connection: on a slow link, behind a transfer's full channel window (2 MiB), this is
 /// reached below about 70 KB/s. One that never answers would otherwise hold every SFTP operation
 /// on the connection, waiting for the session, until the connection ends. Longer than a check
@@ -207,7 +205,7 @@ async fn open(
 /// `sftp.openTimeout` or `net.connectionLost`. A channel given up on is closed, rather than
 /// left open at the server, where it counts against `MaxSessions`.
 async fn subsystem(connection: &ssh::Connection) -> anyhow::Result<Channel<Msg>> {
-    let limit = connection.waited_for_server(SFTP_OPEN_TIMEOUT);
+    let limit = tokio::time::sleep(SFTP_OPEN_TIMEOUT);
     tokio::pin!(limit);
     let handle = connection.handle().clone();
     let mut opening = Box::pin(async move { handle.channel_open_session().await });
@@ -226,7 +224,7 @@ async fn subsystem(connection: &ssh::Connection) -> anyhow::Result<Channel<Msg>>
     };
     let start = async {
         // Sent without waiting for the answer, which comes below: this fails only when the
-        // connection is gone (or waits, while russh is held up on this side).
+        // connection is gone.
         channel.request_subsystem(true, "sftp").await.context(Error::new("net.connectionLost"))?;
         // A server without the subsystem answers with a failure but keeps the channel open,
         // and russh-sftp would wait for its greeting until the request times out.

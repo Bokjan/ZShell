@@ -8,8 +8,7 @@
 
 | 分类 | 事项 | 等什么 / 下一步 |
 |---|---|---|
-| 等待上游 | SSH：一个通道没读，整条连接的接收都停下（已绕过） | 维护者拒绝过同样做法的 PR（russh#730）；考虑用 `[patch]` 维护分支 |
-| 等待上游 | SSH：对端关闭通道后，等窗口的写入一直挂着（已绕过） | 我们的 russh#826 合入并发版 |
+| 等待上游 | SSH：对端关闭通道后，等窗口的写入一直挂着（已绕过） | russh 合入任一修复并发版（我们的 #826，或别人的 #867、#888） |
 | 等待上游 | Windows：依赖树里有两份 windows-rs（0.62 和 0.101，已绕过） | webview2-com 升到 windows 0.101，wry、tao、tauri 跟上并发版 |
 | 等待上游 | Linux：zbus 停在 5 | tauri-plugin-notification（PR 已开）、tauri-plugin-opener 和 keyring（经 zbus-secret-service-keyring-store）都升到 zbus 6 |
 | 等待上游 | 前端：Babel 8 下 React Compiler 编译不了带默认值的解构参数 | react/react#36868 修复并发布 `babel-plugin-react-compiler`（社区修复 PR 未合入） |
@@ -28,32 +27,13 @@
 
 ## 等待上游
 
-### SSH：一个通道没读，整条连接的接收都停下（已绕过）
-
-- **现象**：终端输出积压到暂停读取（`session::Flow`）时，同一连接上的 SFTP、端口转发和复制出来的标签页一起停住，直到终端赶上。这是 ARCHITECTURE.md「背压」里写的代价。
-- **原因**：russh 0.66.1（0.65.1 起这部分没有变）收到 `CHANNEL_DATA` 时（`client/encrypted.rs` 约 630 行），只要窗口降到一半以下，就立即发 `WINDOW_ADJUST`（`session.rs` 的 `adjust_window_size`），不管应用读没读走；随后用 `chan.send(...).await` 把数据放进按条数计的有界队列，队列满了，整个连接任务就停在这里。SSH 本有按通道的窗口，却没有用来做背压，所以我们只能停读整条连接。`Handler::adjust_window` 帮不上忙：它只能改下次的目标大小，而 0.65、0.66 调整时用的都是 `config.window_size`，返回值没有生效（就是下面的 #770）；即使生效，它也是整个会话一个值，调小会拖慢所有通道。russh 也没有手动发窗口调整的公开 API。
-- **绕过**：`ssh::KeepReading`（Windows、Linux 拖出文件时照常读）；SFTP 打开通道的超时只计 russh 等服务器的时间（`ssh::Connection::waited_for_server`）。后者仍有漏洞：经跳板机的连接，跳板机自己的标签页积压输出时，内层连接看起来在等服务器，计时照算，可能误报 `sftp.openTimeout`；需要跳板机上的标签页积压 30 秒以上，暂不处理。
-- **上游**：
-  - [Eugeny/russh#770](https://github.com/Eugeny/russh/issues/770)（2026-09-05，别人提的，没有回复）报的是 `adjust_window` 在客户端不生效，附了复现和一行的修法（客户端也读 `target_window_size`，与服务端一致），顺带问维护者是否考虑按通道设窗口。
-  - [Eugeny/russh#730](https://github.com/Eugeny/russh/pull/730)（PR，2026-06-26）的做法就是我们设想的：`try_send` 进通道队列，满了就在会话里积压，有积压的通道不发 `WINDOW_ADJUST`，应用读走时经 `drain_notify` 唤醒会话清积压、补窗口；同时修了 #770。维护者 2026-07-02 关闭，没有合入，认为是用法不对：拿到 `Channel` 就要一直用 `Channel::wait()` 读走。2026-09-30 有人追问能否像 OpenSSH 那样按通道流控，没有回应。所以再报 issue 多半也是这个答复。
-  - 2026-12-08 核对：0.66.0、0.66.1 没有改这部分，#770 仍没有回复。
-- **#730 与 OpenSSH（`channels.c`）的对比**：
-  - 相同：收到数据时只扣窗口，不立即补；一个通道卡住不挡其他通道、keepalive 和密钥重交换；通道读端已关时当作已消费，照常补窗口。
-  - 「已消费」：OpenSSH 是写出到 fd 的字节（`channel_handle_wfd` 累加 `local_consumed`）；#730 是放进 mpsc 就算，mpsc 满了才开始积压、停补窗口。
-  - 每个通道的缓冲上限：OpenSSH 不超过窗口（2 MiB），都在 `c->output` 里；#730 是窗口加 mpsc 的 100 条（`channel_buffer_size`，每条最多 32 KiB），约 5 MiB，积压队列本身不设上限。
-  - 何时补、补多少：OpenSSH 在窗口低于一半或已消费超过 3 个最大包时，补已消费的字节数；#730 在低于一半时一次补满，有积压时等清空再补。
-  - 对端超窗：OpenSSH 先收下并记下超出量，超过窗口的 10% 就断开（`peer ignored channel window`）；#730 照样交给应用、打一条 warn，对不守流控的对端没有上限。
-  - #730 里 `Handler::data()` 仍是 `await` 的，handler 处理慢照样堵住整条连接；ZShell 的客户端 handler 没有实现它，不受影响。
-- **处理**：上游不打算改，所以用 `[patch]` 维护 russh 分支（Apache-2.0，可以修改后分发），以 #730 为起点。它基于 6 月的 main，客户端和服务端一共改了约 900 行，合到 0.65.1 上多半有冲突。在它的基础上照 OpenSSH 改两处：「已消费」按应用 `recv` 走的字节计（`ChannelReadHalf::recv` 里已经有 `drain_notify`，在那里累加），让每个通道的缓冲不超过窗口；对端超窗超过 10% 时关通道或断开。代价是 russh 每次发版都要把分支重新 rebase 一遍。也可以先在 #730 或 #770 下附上 OpenSSH 的做法再争取一次，但希望不大。分支用上后，`bridge` 暂停时只需不读，删掉 `KeepReading`，`waited_for_server` 不必再排除本地卡顿，ARCHITECTURE.md 的「背压」一条随之改写。
-- **登记**：2026-10-27（评审 3.16.0 的改动时查明）。
-
 ### SSH：对端关闭通道后，等窗口的写入一直挂着（已绕过）
 
 - **现象**：往通道写数据时窗口用完，这时对端关闭通道（例如经端口转发上传大文件，远端服务中途回错并断开），这次写入永远不返回，SSH 连接断开后也不返回。用 `copy_bidirectional` 转发的连接因此一直不结束：规则的连接计数降不下来，转发期间退出的 shell 一直等它。
-- **原因**：russh 0.66.1（0.65.4 起这部分没有变）的写入在窗口为 0 时等通道窗口的 `Notify`：`ChannelTx::poll_writable`（`make_writer`、`into_stream` 和 `data()` 都走这里）和 `ChannelWriteHalf::reserve_writable_chunk`（`data_bytes()`）。能唤醒它的只有 `WINDOW_ADJUST` 和通道打开确认。对端不会给已关闭的通道补窗口，`CHANNEL_CLOSE` 的处理只转发 `ChannelMsg::Close`、把通道从表里删掉，会话结束时也没有人唤醒它。0.65.4 为 GHSA-m6v5-wqxv-mffh 把这里改成 `close_from_peer`，丢掉通道还没发出的数据，但同样不唤醒等窗口的写入。另外，窗口还有余量时，关闭之后的写入返回 Ok，数据被会话丢掉（`Encrypted::data_with_writer` 找不到通道，只打一条 debug 日志）。
+- **原因**：russh 0.67.1（0.65.4 起这部分没有变）的写入在窗口为 0 时等通道窗口的 `Notify`：`ChannelTx::poll_writable`（`make_writer`、`into_stream` 和 `data()` 都走这里）和 `ChannelWriteHalf::reserve_writable_chunk`（`data_bytes()`）。能唤醒它的只有 `WINDOW_ADJUST` 和通道打开确认。对端不会给已关闭的通道补窗口，`CHANNEL_CLOSE` 的处理只转发 `ChannelMsg::Close`、把通道从表里删掉，会话结束时也没有人唤醒它。0.65.4 为 GHSA-m6v5-wqxv-mffh 把这里改成 `close_from_peer`，丢掉通道还没发出的数据，但同样不唤醒等窗口的写入。另外，窗口还有余量时，关闭之后的写入返回 Ok，数据被会话丢掉（`Encrypted::data_with_writer` 找不到通道，只打一条 debug 日志）。
 - **绕过**：`forward/mod.rs` 的 `bridge` 不用 `copy_bidirectional`，收到 `ChannelMsg::Close` 就结束（提交 1fab582）。`ssh/tests.rs` 的 `a_channel_closed_while_out_of_window_holds_up_only_itself` 最后要 `writer.abort()`，也是因为写入一直挂着。没有绕过的路径有 SFTP（russh-sftp 跑在 `into_stream()` 上）、agent 转发（`ssh/handler.rs` 的 `copy_bidirectional`）和跳板机隧道（`ssh/mod.rs` 的 `into_stream()`）。它们要对端在传输中途关闭通道、本地还有超过剩余窗口的数据要发才会遇到，都很少见，没有实测。
-- **上游**：之前没有人报过。同在关闭路径上的 [Eugeny/russh#789](https://github.com/Eugeny/russh/issues/789)（窗口重复计数，#790 已修）和 [Eugeny/russh#806](https://github.com/Eugeny/russh/issues/806)（对端关闭仍有待发数据的通道后，整个会话发不出东西；开着，没有 PR）是别的问题。我们提了 [Eugeny/russh#826](https://github.com/Eugeny/russh/pull/826)（2026-11-17，fork `Bokjan/russh` 的 `fix/wake-writers-on-channel-close` 分支）：`WindowSizeRef` 加一个关闭标记，对端的 `CHANNEL_CLOSE` 到达时和会话被丢弃时标上并唤醒等待的写入，之后的写入一律失败（`AsyncWrite` 返回 `BrokenPipe`，`data_bytes()` 返回 `Error::SendError`）。russh 自己的 `tests/test_window_adjust.rs` 原本也要 `abort()` 上传任务，PR 把它改成等任务自己结束。维护者拒绝过范围更大的按通道流控 PR（#730），所以这个 PR 只修 bug，写明不涉及流控。2026-11-26 核对：维护者发了 0.65.3、0.65.4 两个安全修复版，#826 还没有人评审，与 main 没有冲突。2026-12-08 再核对：维护者又发了 0.66.0（两个安全修复和几处破坏性改动）和 0.66.1，#826 仍没有人评审，与 main 仍没有冲突。
-- **处理**：包含 #826 的版本发布后升级 russh，把 `ssh/tests.rs` 里的 `writer.abort()` 改成断言写入返回错误，删掉 `bridge` 注释里「russh 不唤醒」那句。`bridge` 本身不用改回 `copy_bidirectional`：服务器关闭通道就结束连接，本来就该这样。评审要求修改时，在本地 clone 的同一分支上改，推到 fork。
+- **上游**：之前没有人报过。同在关闭路径上的 [Eugeny/russh#789](https://github.com/Eugeny/russh/issues/789)（窗口重复计数，#790 已修）和 [Eugeny/russh#806](https://github.com/Eugeny/russh/issues/806)（对端关闭仍有待发数据的通道后，整个会话发不出东西；开着，没有 PR）是别的问题。我们提了 [Eugeny/russh#826](https://github.com/Eugeny/russh/pull/826)（2026-11-17，fork `Bokjan/russh` 的 `fix/wake-writers-on-channel-close` 分支）：`WindowSizeRef` 加一个关闭标记，对端的 `CHANNEL_CLOSE` 到达时和会话被丢弃时标上并唤醒等待的写入，之后的写入一律失败（`AsyncWrite` 返回 `BrokenPipe`，`data_bytes()` 返回 `Error::SendError`）。russh 自己的 `tests/test_window_adjust.rs` 原本也要 `abort()` 上传任务，PR 把它改成等任务自己结束。2026-12-24 核对：0.67.0、0.67.1 都没有修这个问题；#826 没有人评审，现在与 main 有冲突。修同一个问题的还有别人的两个 PR，做法都是给 `WindowSizeRef` 加关闭标记，也都没有评审、与 main 冲突：[Eugeny/russh#867](https://github.com/Eugeny/russh/pull/867)（2026-12-13，修 #866，范围与我们的基本相同，另外处理了对端回应我方 `CHANNEL_CLOSE` 的情况）和 [Eugeny/russh#888](https://github.com/Eugeny/russh/pull/888)（2026-12-22，另外还改了取消打开通道时的清理和 EOF 之后的读取）。
+- **处理**：等任一修复合入并发版后升级 russh，把 `ssh/tests.rs` 里的 `writer.abort()` 改成断言写入返回错误，删掉 `bridge` 注释里「russh 不唤醒」那句。`bridge` 本身不用改回 `copy_bidirectional`：服务器关闭通道就结束连接，本来就该这样。
 - **登记**：2026-11-17。
 
 ### Windows：依赖树里有两份 windows-rs（0.62 和 0.101，已绕过）
@@ -179,7 +159,7 @@
 ### SFTP：远距离服务器上单个文件的速度受 2 MiB 窗口限制
 
 - **现状**：一个文件在途的数据最多约 2 MiB，速度上限约为 2 MiB ÷ RTT：10 ms 时约 200 MiB/s，100 ms 约 20 MiB/s，250 ms 约 8 MiB/s，与 OpenSSH 的 `sftp` 相同。下载受 russh 默认的通道窗口（2 MiB）和每个文件 8 个读请求（`sftp/channels.rs` 的 `SFTP_CONCURRENT_READS`）限制；上传受服务器给的窗口限制（OpenSSH 是 2 MiB），客户端改不了。
-- **为什么不改**：russh 0.65.1 的窗口按连接设置（`client::Config::window_size`，开每个通道都用它，没有按通道指定的接口）。整体调大会让 shell 在 Ctrl+C 后多出几倍的积压输出（2026-10-17 性能评审 P0-3）。
+- **为什么不改**：russh 0.67.1 的窗口仍按连接设置（`client::Config::window_size`，开每个通道都用它，没有按通道指定的接口）。整体调大会让 shell 在 Ctrl+C 后多出几倍的积压输出（2026-10-17 性能评审 P0-3）。
 - **可选做法**：
   - 给 russh 提 PR，开通道时可以指定窗口，只调大传输通道（8–16 MiB），同时把传输通道的并发读提到 32 左右。只对下载有效。
   - 传输另开一条 SSH 连接（WinSCP、FileZilla 的做法），在那条连接上调大窗口。代价是要再认证一次，要输验证码的服务器会再问一次；跳板机与代理也要重走。

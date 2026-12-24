@@ -13,8 +13,8 @@
 //! one, when nothing comes while russh waits for it, and either what russh sent after the
 //! request went unanswered for the whole wait, or russh waited for room to write all along.
 //!
-//! Otherwise the connection is left alone: russh may be held up on this side (a terminal behind
-//! on its output, see `super::bridge`), when it neither reads nor sends; or it may hold back the
+//! Otherwise the connection is left alone: russh may be held up on this side (see
+//! `super::abortable::Link::waiting`), when it neither reads nor sends; or it may hold back the
 //! request, as it holds back all we send while keys are exchanged again. Only one check runs at
 //! a time.
 //!

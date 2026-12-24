@@ -251,32 +251,6 @@ async fn typing_while_output_is_paused_keeps_the_connection() {
     shell.bridge.abort();
 }
 
-/// While the main thread waits for files dragged out of the window, it shows no output and
-/// acknowledges none: output is read on rather than paused, which would stop the connection
-/// the download runs on until its requests time out.
-#[tokio::test]
-async fn output_is_read_on_while_the_main_thread_waits_for_a_download() {
-    let shell = Shell::start(true).await;
-    shell.paused().await;
-    let _ = shell.output.try_iter().count();
-
-    let reading = KeepReading::hold();
-    let read: usize = tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            let read = shell.output.try_iter().map(|bytes| bytes.len()).sum();
-            if read > 0 {
-                break read;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("output stayed paused");
-    drop(reading);
-    assert!(read > 0 && shell.flow.is_paused());
-    shell.bridge.abort();
-}
-
 /// A terminal behind on its output holds up only itself: files are copied and connections
 /// forwarded meanwhile, more than a channel's window each way. Before russh 0.67, a channel not
 /// read stopped the whole connection.
@@ -506,8 +480,8 @@ async fn window_adjustments_on_unread_channels_hold_up_nothing_else() {
     assert_eq!(echo.expect("the connection waits for the unread channels"), *b"ping");
 }
 
-/// Output that waited while the terminal was behind comes in pieces: russh hands over all of it
-/// at once.
+/// Output that waited while the terminal was behind comes in pieces, and pauses again in time:
+/// russh hands over all of it at once.
 #[tokio::test]
 async fn output_that_waited_comes_in_pieces() {
     let shell = Shell::start(true).await;
@@ -515,7 +489,9 @@ async fn output_that_waited_comes_in_pieces() {
         shell.paused().await;
         let pieces: Vec<usize> = shell.output.try_iter().map(|bytes| bytes.len()).collect();
         assert!(pieces.iter().all(|len| *len <= PIECE), "{pieces:?}");
-        shell.flow.ack(pieces.iter().sum());
+        let shown = pieces.iter().sum();
+        assert!(shown < (2 << 20) + PIECE, "{shown} bytes shown before pausing");
+        shell.flow.ack(shown);
     }
     shell.bridge.abort();
 }

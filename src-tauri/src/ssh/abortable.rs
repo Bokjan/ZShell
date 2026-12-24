@@ -261,8 +261,8 @@ impl Link {
     }
 
     /// Whether russh waits for the peer: to read something, or for room to write. Neither when
-    /// its connection task is held up on this side, by a channel not read (see
-    /// `super::bridge`).
+    /// its connection task is held up on this side, by a channel not read that has no place left
+    /// for a message (see `super::client_config`).
     pub fn waiting(&self) -> bool {
         self.0.reading.load(Ordering::Relaxed) || self.writing()
     }
