@@ -1,6 +1,6 @@
 # RustSec advisories that `cargo audit` (CI's Advisories job) reports but that don't apply to
 # ZShell, each with why and when to look again. Warnings (unmaintained, unsound) don't fail
-# the job and aren't listed; docs/TODO.md tracks the ones that matter (glib 0.18 on Linux).
+# the job and aren't listed.
 
 [advisories]
 ignore = [
